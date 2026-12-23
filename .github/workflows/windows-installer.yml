@@ -58,5 +58,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG_NAME="${GITHUB_REF#refs/tags/}"
-          gh release create "$TAG_NAME" desktop-app/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe --title "AI Voice Assistant $TAG_NAME" --notes "Windows 10/11 x64 installer (Tauri 2 + pc_robot + ai-brain)." || true
+          $TAG_NAME = $env:GITHUB_REF -replace '^refs/tags/', ''
+          $ASSETS = @(
+            Get-ChildItem -Path "desktop-app/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe", "desktop-app/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi" -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.FullName }
+          )
+          gh release create $TAG_NAME @ASSETS --title "AI Voice Assistant $TAG_NAME" --notes "Windows 10/11 x64 installer (Tauri 2 + pc_robot + ai-brain)."
