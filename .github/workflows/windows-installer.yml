@@ -38,11 +38,29 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     steps:
+      - name: Enable long paths (Windows)
+        shell: pwsh
+        run: |
+          New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" `
+            -Name "LongPathsEnabled" -Value 1 -PropertyType DWORD -Force
+          git config --system core.longpaths true
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Install Vulkan SDK (Windows x64)
+        uses: humbletim/install-vulkan-sdk@v1.2
+        with:
+          version: 1.4.309.0
+          cache: true
+      - name: Shorten Cargo target dir (Windows MAX_PATH)
+        shell: pwsh
+        run: |
+          $drive = Split-Path -Qualifier $env:GITHUB_WORKSPACE
+          $targetDir = "$drive\t"
+          New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+          echo "CARGO_TARGET_DIR=$targetDir" >> $env:GITHUB_ENV
       - name: Install frontend dependencies & build Tauri 2 x64 installer
         working-directory: desktop-app
         run: |
@@ -52,15 +70,16 @@ jobs:
         with:
           name: windows-x64-installer
           path: |
-            desktop-app/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
-            desktop-app/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $TAG_NAME = $env:GITHUB_REF -replace '^refs/tags/', ''
+          $BUNDLE_DIR = "$env:CARGO_TARGET_DIR\x86_64-pc-windows-msvc\release\bundle"
           $ASSETS = @(
-            Get-ChildItem -Path "desktop-app/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe", "desktop-app/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi" -ErrorAction SilentlyContinue |
+            Get-ChildItem -Path "$BUNDLE_DIR\nsis\*.exe", "$BUNDLE_DIR\msi\*.msi" -ErrorAction SilentlyContinue |
             ForEach-Object { $_.FullName }
           )
           gh release create $TAG_NAME @ASSETS --title "AI Voice Assistant $TAG_NAME" --notes "Windows 10/11 x64 installer (Tauri 2 + pc_robot + ai-brain)."
