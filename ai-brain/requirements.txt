@@ -1,0 +1,7 @@
+pydantic>=2.7.0
+httpx>=0.27.0
+websockets>=13.0
+faster-whisper>=1.1.0
+numpy>=1.26.0
+soundfile>=0.12.1
+pytest>=8.0.0

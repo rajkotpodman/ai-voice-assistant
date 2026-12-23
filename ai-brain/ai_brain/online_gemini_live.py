@@ -1,0 +1,191 @@
+from __future__ import annotations
+
+import base64
+import json
+from typing import Any, Callable, Dict, Optional
+
+import httpx
+
+from ai_brain.config import GROQ_MODELS, BrainConfig
+from ai_brain.tool_bridge import TOOL_DECLARATIONS, PCActionBridge
+
+SYSTEM_INSTRUCTION = (
+    "You are an ultra-fast Windows 10/11 AI Voice Assistant & PC Robot. "
+    "Understand and reply naturally in English, Hindi, or Gujarati depending on what the user speaks. "
+    "You receive live screen frames (960x540 JPEG) and UIA elements. "
+    "Prefer L0-L3 semantic tools (run_cli_command, uia_click, press_shortcut, unicode_paste) over raw_click. "
+    "CRITICAL SAFETY: Before running any destructive L0 command, deleting files, or sending a message, "
+    "ALWAYS ask the user verbally for confirmation first."
+)
+
+
+class GeminiLiveSession:
+    """Single-WebSocket Gemini Live session streaming mic PCM16 audio + 960x540 JPEG screen frames with barge-in."""
+
+    def __init__(
+        self,
+        config: BrainConfig,
+        bridge: PCActionBridge,
+        on_audio_out: Optional[Callable[[bytes], None]] = None,
+        on_barge_in: Optional[Callable[[], None]] = None,
+    ) -> None:
+        self.config = config
+        self.bridge = bridge
+        self.on_audio_out = on_audio_out
+        self.on_barge_in = on_barge_in
+        self._ws: Any = None
+
+    def build_ws_url(self) -> str:
+        return (
+            "wss://generativelanguage.googleapis.com/ws/"
+            "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+            f"?key={self.config.gemini_api_key}"
+        )
+
+    def build_setup_payload(self) -> Dict[str, Any]:
+        return {
+            "setup": {
+                "model": f"models/{self.config.gemini_live_model}",
+                "generationConfig": {
+                    "responseModalities": ["AUDIO", "TEXT"],
+                    "speechConfig": {
+                        "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Aoede"}}
+                    },
+                },
+                "systemInstruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
+                "tools": [{"functionDeclarations": TOOL_DECLARATIONS}],
+            }
+        }
+
+    async def connect_and_run(self) -> None:
+        import websockets
+
+        async with websockets.connect(self.build_ws_url(), max_size=8 * 1024 * 1024) as ws:
+            self._ws = ws
+            await ws.send(json.dumps(self.build_setup_payload()))
+            async for raw in ws:
+                msg = json.loads(raw)
+                await self._handle_server_message(msg)
+
+    async def send_mic_pcm16(self, pcm_bytes: bytes, sample_rate: int = 16000) -> None:
+        if self._ws is None:
+            return
+        payload = {
+            "realtimeInput": {
+                "mediaChunks": [
+                    {
+                        "mimeType": f"audio/pcm;rate={sample_rate}",
+                        "data": base64.b64encode(pcm_bytes).decode("ascii"),
+                    }
+                ]
+            }
+        }
+        await self._ws.send(json.dumps(payload))
+
+    async def send_screen_jpeg(self, jpeg_bytes: bytes) -> None:
+        if self._ws is None:
+            return
+        payload = {
+            "realtimeInput": {
+                "mediaChunks": [
+                    {
+                        "mimeType": "image/jpeg",
+                        "data": base64.b64encode(jpeg_bytes).decode("ascii"),
+                    }
+                ]
+            }
+        }
+        await self._ws.send(json.dumps(payload))
+
+    async def _handle_server_message(self, msg: Dict[str, Any]) -> None:
+        server_content = msg.get("serverContent") or {}
+        if server_content.get("interrupted") and self.on_barge_in is not None:
+            self.on_barge_in()
+
+        model_turn = server_content.get("modelTurn") or {}
+        for part in model_turn.get("parts") or []:
+            inline = part.get("inlineData") or {}
+            if inline.get("mimeType", "").startswith("audio/") and inline.get("data"):
+                if self.on_audio_out is not None:
+                    self.on_audio_out(base64.b64decode(inline["data"]))
+
+        tool_call = msg.get("toolCall") or {}
+        for call in tool_call.get("functionCalls") or []:
+            name = str(call.get("name", ""))
+            args = call.get("args") or {}
+            result = self.bridge.execute_tool(name, args, confirmed=False)
+            if self._ws is not None:
+                await self._ws.send(
+                    json.dumps(
+                        {
+                            "toolResponse": {
+                                "functionResponses": [
+                                    {
+                                        "id": call.get("id"),
+                                        "name": name,
+                                        "response": result,
+                                    }
+                                ]
+                            }
+                        }
+                    )
+                )
+
+
+class GroqBackupAgent:
+    """Fast reasoning & tool-calling backup via Groq (openai/gpt-oss-120b -> llama-3.3-70b-versatile)."""
+
+    def __init__(self, config: BrainConfig, bridge: PCActionBridge) -> None:
+        self.config = config
+        self.bridge = bridge
+
+    def chat_with_tools(self, user_text: str, uia_summary: str = "") -> Dict[str, Any]:
+        if not self.config.groq_api_key:
+            raise RuntimeError("GROQ_API_KEY is not configured.")
+
+        url = "https://api.groq.com/openai/v1/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.config.groq_api_key}",
+            "Content-Type": "application/json",
+        }
+        tools = [{"type": "function", "function": t} for t in TOOL_DECLARATIONS]
+        messages = [
+            {"role": "system", "content": SYSTEM_INSTRUCTION},
+            {
+                "role": "user",
+                "content": f"ACTIVE UIA:\n{uia_summary}\n\nUSER COMMAND:\n{user_text}"
+                if uia_summary
+                else user_text,
+            },
+        ]
+
+        last_exc: Optional[Exception] = None
+        for model_name in self.config.groq_models or GROQ_MODELS:
+            try:
+                with httpx.Client(timeout=30.0) as client:
+                    resp = client.post(
+                        url,
+                        headers=headers,
+                        json={
+                            "model": model_name,
+                            "messages": messages,
+                            "tools": tools,
+                            "tool_choice": "auto",
+                            "temperature": 0.2,
+                        },
+                    )
+                    if resp.status_code == 404:
+                        last_exc = RuntimeError(f"Groq model {model_name} returned 404")
+                        continue
+                    resp.raise_for_status()
+                    data = resp.json()
+                choice = data["choices"][0]["message"]
+                return {
+                    "model": model_name,
+                    "content": choice.get("content") or "",
+                    "tool_calls": choice.get("tool_calls") or [],
+                }
+            except Exception as exc:
+                last_exc = exc
+        assert last_exc is not None
+        raise last_exc

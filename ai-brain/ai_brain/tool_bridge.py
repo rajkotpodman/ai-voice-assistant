@@ -1,0 +1,207 @@
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import httpx
+
+_DESTRUCTIVE_CLI_RE = re.compile(
+    r"\b(?:format|rmdir|rd|del|erase|shutdown|diskpart|bcdedit|cipher\s+/w|remove-item|rm\s+-rf?)\b",
+    re.I,
+)
+_SEND_MESSAGE_RE = re.compile(
+    r"\b(?:send|whatsapp|telegram|email|mail|sms|dm|post|submit|tweet|reply)\b",
+    re.I,
+)
+
+TOOL_DECLARATIONS: List[Dict[str, Any]] = [
+    {
+        "name": "read_uia_snapshot",
+        "description": "Read visible buttons, text fields, and window title of the active Windows app.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "max_elements": {"type": "integer", "default": 80},
+            },
+        },
+    },
+    {
+        "name": "run_cli_command",
+        "description": "L0: Run an OS/CLI command on Windows (destructive/delete commands require verbal confirmation).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "explicit_approval": {"type": "boolean", "default": False},
+            },
+            "required": ["command"],
+        },
+    },
+    {
+        "name": "uia_click",
+        "description": "L1: Semantic Windows UI Automation click by element_name and optional window_title.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "element_name": {"type": "string"},
+                "window_title": {"type": "string"},
+            },
+            "required": ["element_name"],
+        },
+    },
+    {
+        "name": "press_shortcut",
+        "description": "L2: Send a keyboard shortcut (Ctrl, Alt, Shift, Win, Enter, Tab, Esc).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "keys": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["keys"],
+        },
+    },
+    {
+        "name": "unicode_paste",
+        "description": "L3: Paste English, Hindi, or Gujarati Unicode text cleanly via Windows clipboard.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string"},
+                "is_send_message": {"type": "boolean", "default": False},
+            },
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "raw_click",
+        "description": "L4: Raw mouse click fallback at (x, y) only when UIA cannot see a custom/canvas element.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer"},
+                "y": {"type": "integer"},
+                "right_button": {"type": "boolean", "default": False},
+                "double_click": {"type": "boolean", "default": False},
+            },
+            "required": ["x", "y"],
+        },
+    },
+]
+
+
+def requires_verbal_confirmation(tool_name: str, args: Dict[str, Any]) -> Optional[str]:
+    """Return a verbal confirmation question if the action is destructive, deletes files, or sends a message."""
+    if tool_name == "run_cli_command":
+        cmd = str(args.get("command", "")).strip()
+        if _DESTRUCTIVE_CLI_RE.search(cmd):
+            return f"Are you sure you want me to run this command: '{cmd}'? Please say yes to confirm."
+    if tool_name == "uia_click":
+        target = f"{args.get('window_title', '')} {args.get('element_name', '')}"
+        if _SEND_MESSAGE_RE.search(target) or re.search(r"\b(?:delete|remove|trash|erase)\b", target, re.I):
+            return f"Should I click '{args.get('element_name')}' to send or delete? Please confirm verbally."
+    if tool_name == "unicode_paste" and bool(args.get("is_send_message")):
+        preview = str(args.get("text", ""))[:40]
+        return f"Should I paste and send the message '{preview}'? Please confirm verbally."
+    if tool_name == "press_shortcut":
+        keys = [str(k).upper() for k in (args.get("keys") or [])]
+        if "DELETE" in keys or ("CTRL" in keys and "ENTER" in keys and bool(args.get("is_send_message"))):
+            return f"Should I press {'+'.join(keys)}? Please confirm verbally."
+    return None
+
+
+class PCActionBridge:
+    """Forwards AI tool calls to the Rust desktop-app PC Robot bridge with verbal confirmation & audit logging."""
+
+    def __init__(
+        self,
+        bridge_url: str = "http://127.0.0.1:9420",
+        logs_dir: Optional[Path] = None,
+    ) -> None:
+        self.bridge_url = bridge_url.rstrip("/")
+        self.logs_dir = logs_dir or (Path(__file__).resolve().parents[2] / "logs")
+
+    def _audit(self, level: str, target: str, success: bool, detail: str) -> None:
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "level": level,
+            "target": target,
+            "success": success,
+            "detail": detail,
+            "source": "ai_brain",
+        }
+        log_file = self.logs_dir / "actions.jsonl"
+        with log_file.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    def execute_tool(
+        self,
+        tool_name: str,
+        args: Dict[str, Any],
+        confirmed: bool = False,
+    ) -> Dict[str, Any]:
+        """Execute a tool call on the Rust PC Robot bridge, enforcing verbal confirmation first."""
+        prompt = requires_verbal_confirmation(tool_name, args)
+        if prompt and not confirmed:
+            self._audit("GUARD", tool_name, False, f"Awaiting verbal confirmation: {prompt}")
+            return {
+                "status": "needs_verbal_confirmation",
+                "tool": tool_name,
+                "prompt": prompt,
+            }
+
+        payload = self._to_rust_payload(tool_name, args, confirmed=confirmed)
+        endpoint = (
+            f"{self.bridge_url}/uia"
+            if tool_name == "read_uia_snapshot"
+            else f"{self.bridge_url}/action"
+        )
+        try:
+            with httpx.Client(timeout=15.0) as client:
+                resp = client.post(endpoint, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+            self._audit(tool_name, str(args)[:120], True, "Dispatched to Rust pc_robot")
+            return {"status": "ok", "result": data}
+        except Exception as exc:
+            self._audit(tool_name, str(args)[:120], False, str(exc))
+            return {"status": "error", "error": str(exc)}
+
+    @staticmethod
+    def _to_rust_payload(tool_name: str, args: Dict[str, Any], confirmed: bool) -> Dict[str, Any]:
+        if tool_name == "read_uia_snapshot":
+            return {"max_elements": int(args.get("max_elements", 80))}
+        if tool_name == "run_cli_command":
+            return {
+                "kind": "cli_command",
+                "command": str(args.get("command", "")),
+                "explicit_approval": bool(confirmed or args.get("explicit_approval", False)),
+            }
+        if tool_name == "uia_click":
+            return {
+                "kind": "uia_click",
+                "element_name": str(args.get("element_name", "")),
+                "window_title": args.get("window_title"),
+            }
+        if tool_name == "press_shortcut":
+            return {
+                "kind": "shortcut",
+                "keys": list(args.get("keys") or []),
+            }
+        if tool_name == "unicode_paste":
+            return {
+                "kind": "unicode_paste",
+                "text": str(args.get("text", "")),
+            }
+        if tool_name == "raw_click":
+            return {
+                "kind": "raw_click",
+                "x": int(args.get("x", 0)),
+                "y": int(args.get("y", 0)),
+                "right_button": bool(args.get("right_button", False)),
+                "double_click": bool(args.get("double_click", False)),
+            }
+        raise ValueError(f"Unknown PC Robot tool: {tool_name}")

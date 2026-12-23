@@ -1,0 +1,59 @@
+name: Windows 10/11 x64 CI & Installer
+
+on:
+  push:
+    branches: [ main ]
+    tags:
+      - "v*"
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-audit:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Python dependencies & run ai-brain / android-bridge tests
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r ai-brain/requirements.txt
+          cd ai-brain && pytest -v
+          cd ../android-bridge && $env:PYTHONPATH="." ; pytest -v tests/test_android_bridge.py
+      - name: Test Rust pc_robot crate (x86_64-pc-windows-msvc)
+        run: |
+          cd desktop-app/crates/pc-robot
+          cargo test
+
+  build-windows-installer:
+    needs: [test-and-audit]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install frontend dependencies & build Tauri 2 x64 installer
+        working-directory: desktop-app
+        run: |
+          bun install
+          bun run tauri build --target x86_64-pc-windows-msvc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-installer
+          path: |
+            desktop-app/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            desktop-app/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG_NAME="${GITHUB_REF#refs/tags/}"
+          gh release create "$TAG_NAME" desktop-app/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe --title "AI Voice Assistant $TAG_NAME" --notes "Windows 10/11 x64 installer (Tauri 2 + pc_robot + ai-brain)." || true

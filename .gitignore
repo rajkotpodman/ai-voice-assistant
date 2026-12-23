@@ -1,0 +1,31 @@
+# Secrets & Credentials
+.env
+.env*
+*.key
+*.pem
+credentials.json
+assistant_urls.json
+
+# Logs & Runtime Data
+logs/
+*.jsonl
+
+# Local Models & Weights
+models/
+*.onnx
+*.gguf
+*.bin
+*.pt
+*.safetensors
+
+# Build & Cache Artifacts
+target/
+dist/
+build/
+node_modules/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+vendor/
