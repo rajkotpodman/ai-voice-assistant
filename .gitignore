@@ -7,11 +7,11 @@ credentials.json
 assistant_urls.json
 
 # Logs & Runtime Data
-logs/
+/logs/
 *.jsonl
 
 # Local Models & Weights
-models/
+/models/
 *.onnx
 *.gguf
 *.bin
