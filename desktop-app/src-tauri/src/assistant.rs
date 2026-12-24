@@ -4012,11 +4012,14 @@ async fn run_assistant_turn_inner(
         return;
     };
 
-    let model = settings
+    let mut model = settings
         .assistant_models
         .get(&provider.id)
         .cloned()
         .unwrap_or_default();
+    if model.trim().is_empty() && provider.id == "groq" {
+        model = "openai/gpt-oss-120b".to_string();
+    }
     if model.trim().is_empty() {
         emit_error(
             &app,
@@ -4030,11 +4033,43 @@ async fn run_assistant_turn_inner(
         return;
     }
 
-    let api_key = settings
+    let mut api_key = settings
         .post_process_api_keys
         .get(&provider.id)
         .cloned()
         .unwrap_or_default();
+    if api_key.trim().is_empty() && provider.id == "groq" {
+        if let Ok(env_key) = std::env::var("GROQ_API_KEY") {
+            if !env_key.trim().is_empty() {
+                api_key = env_key;
+            }
+        }
+        if api_key.trim().is_empty() {
+            if let Ok(entry) = keyring::Entry::new("ai-voice-assistant-byo", "groq_api_key") {
+                if let Ok(k) = entry.get_password() {
+                    if !k.trim().is_empty() {
+                        api_key = k;
+                    }
+                }
+            }
+        }
+    }
+    let keyless_provider = matches!(
+        provider.id.as_str(),
+        "builtin" | "local" | "custom" | "apple_intelligence" | "ollama" | "lm_studio"
+    );
+    if api_key.trim().is_empty() && !keyless_provider {
+        emit_error(
+            &app,
+            "no_api_key",
+            format!(
+                "No API key configured for '{}'. Add your API key in Settings or HUD Settings.",
+                provider.label
+            ),
+        );
+        emit_state(&app, "idle");
+        return;
+    }
 
     // Providers that need a compact request body: Azure's gateway rejects
     // oversized JSON, and the local engine (built-in, or an Ollama/LM Studio

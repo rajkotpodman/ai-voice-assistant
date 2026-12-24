@@ -258,6 +258,7 @@ const QuickAsk: React.FC<QuickAskProps> = ({
               ref={inputRef}
               className="qa-input"
               type="text"
+              data-tauri-drag-region="false"
               value={input}
               placeholder={t("assistant.bar.placeholder")}
               aria-label={t("assistant.bar.placeholder")}
@@ -273,6 +274,7 @@ const QuickAsk: React.FC<QuickAskProps> = ({
             <button
               type="button"
               className="qa-send"
+              data-tauri-drag-region="false"
               onClick={onSubmit}
               onMouseDown={stopDrag}
               disabled={!input.trim()}

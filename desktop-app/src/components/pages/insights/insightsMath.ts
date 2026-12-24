@@ -107,7 +107,7 @@ export const dayParts = (insights: Insights): Map<string, DayParts> => {
 
 /** Questions put to the assistant: quick asks plus things said on calls. */
 export const assistantQuestions = (insights: Insights): number =>
-  insights.assistant.asks + insights.assistant.call_turns;
+  (insights?.assistant?.asks ?? 0) + (insights?.assistant?.call_turns ?? 0);
 
 /** Whether an activity has ever been used. */
 export const hasActivity = (
@@ -118,11 +118,11 @@ export const hasActivity = (
     case "all":
       return FEATURES.some((feature) => hasActivity(insights, feature));
     case "dictation":
-      return insights.dictation.total_words > 0;
+      return (insights?.dictation?.total_words ?? 0) > 0;
     case "assistant":
-      return assistantQuestions(insights) > 0 || insights.assistant.calls > 0;
+      return assistantQuestions(insights) > 0 || (insights?.assistant?.calls ?? 0) > 0;
     case "meetings":
-      return insights.meetings.meetings > 0;
+      return (insights?.meetings?.meetings ?? 0) > 0;
   }
 };
 

@@ -4404,7 +4404,12 @@ pub fn get_default_settings() -> AppSettings {
         assistant_models: {
             let mut map = HashMap::new();
             for provider in default_post_process_providers() {
-                map.insert(provider.id, String::new());
+                let default_model = if provider.id == "groq" {
+                    "openai/gpt-oss-120b".to_string()
+                } else {
+                    String::new()
+                };
+                map.insert(provider.id, default_model);
             }
             map
         },

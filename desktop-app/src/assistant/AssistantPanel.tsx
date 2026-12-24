@@ -1042,9 +1042,20 @@ const AssistantPanel: React.FC = () => {
               : "tts_local";
       setError({ code, detail: "" });
       setState((s) => (s === "speaking" ? "idle" : s));
+      // Automatic Windows SAPI / Web Speech API fallback so voice replies never stay silent.
+      const lastAssistant = [...history].reverse().find((m) => m.role === "assistant")?.content?.trim();
+      if (lastAssistant && typeof window !== "undefined" && "speechSynthesis" in window) {
+        try {
+          window.speechSynthesis.cancel();
+          const utter = new SpeechSynthesisUtterance(lastAssistant);
+          window.speechSynthesis.speak(utter);
+        } catch {
+          // ignore if speechSynthesis is unavailable
+        }
+      }
     }
     if (!err) kokoroErrorRef.current = false;
-  }, [tts.error, kokoroDevice, kokoroNativeReady]);
+  }, [tts.error, kokoroDevice, kokoroNativeReady, history]);
 
   // When local voice audio was blocked from auto-playing, the next click in the
   // panel is exactly the user gesture the system was waiting for.

@@ -1,6 +1,8 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { listen } from "@tauri-apps/api/event";
 import { commands } from "@/bindings";
+import { Button } from "@/components/ui/Button";
 import { useSettings } from "@/hooks/useSettings";
 import { useSettingCommand } from "@/hooks/useSettingCommand";
 import { Page, PageHeader } from "@/components/ui/Page";
@@ -42,6 +44,77 @@ export const AssistantPage: React.FC = () => {
   const enabled = settings?.assistant_enabled ?? true;
   const ttsEnabled = settings?.assistant_tts_enabled ?? false;
   const holdToTalk = getSetting("assistant_push_to_talk") ?? true;
+
+  // Direct inline Ask & Voice test box so typing + Enter + TTS work right inside AssistantPage.
+  const [promptInput, setPromptInput] = useState("");
+  const [asking, setAsking] = useState(false);
+  const [replyText, setReplyText] = useState("");
+  const [askError, setAskError] = useState<string | null>(null);
+  const [ttsStatus, setTtsStatus] = useState<string | null>(null);
+
+  useEffect(() => {
+    let mounted = true;
+    const unlisteners: Array<() => void> = [];
+    void listen<string>("assistant-token", (e) => {
+      if (mounted) setReplyText((prev) => prev + e.payload);
+    }).then((u) => unlisteners.push(u));
+    void listen<string>("assistant-done", (e) => {
+      if (mounted) {
+        if (e.payload) setReplyText(e.payload);
+        setAsking(false);
+      }
+    }).then((u) => unlisteners.push(u));
+    void listen<{ code?: string; detail?: string }>("assistant-error", (e) => {
+      if (mounted) {
+        setAskError(e.payload?.detail || e.payload?.code || "Assistant request failed.");
+        setAsking(false);
+      }
+    }).then((u) => unlisteners.push(u));
+    return () => {
+      mounted = false;
+      unlisteners.forEach((u) => u());
+    };
+  }, []);
+
+  const handleDirectAsk = async () => {
+    const q = promptInput.trim();
+    if (!q || asking) return;
+    setAsking(true);
+    setAskError(null);
+    setReplyText("");
+    try {
+      const res = await commands.assistantSendText(q);
+      if (res.status !== "ok") {
+        setAskError(String(res.error));
+        setAsking(false);
+      }
+    } catch (err) {
+      setAskError(err instanceof Error ? err.message : String(err));
+      setAsking(false);
+    }
+  };
+
+  const handleSpeakReply = async () => {
+    const text = replyText.trim() || "Voice reply test is working.";
+    setTtsStatus("Checking voice engine...");
+    try {
+      const res = await commands.assistantTestTts(text);
+      if (res.status === "ok") {
+        setTtsStatus("Spoke reply via configured TTS engine.");
+        return;
+      }
+    } catch {
+      // fall through to Windows SAPI / Web Speech API fallback
+    }
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(text);
+      window.speechSynthesis.speak(utter);
+      setTtsStatus("Local Kokoro server not running — using Windows system voice fallback.");
+    } else {
+      setTtsStatus("TTS unavailable on this system.");
+    }
+  };
 
   const setEnabled = async (value: boolean) => {
     setSwitching(true);
@@ -110,6 +183,64 @@ export const AssistantPage: React.FC = () => {
               </div>
             }
           />
+
+          <SettingsGroup className="mt-6" title="Ask & Voice Studio">
+            <div className="space-y-3 p-4">
+              <div className="flex flex-wrap gap-2">
+                <input
+                  type="text"
+                  data-testid="assistant-direct-input"
+                  value={promptInput}
+                  onChange={(e) => setPromptInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault();
+                      void handleDirectAsk();
+                    }
+                  }}
+                  placeholder="Type a prompt for the AI Assistant and press Enter..."
+                  className="min-w-0 flex-1 rounded-xl border border-hairline bg-canvas px-3.5 py-2 text-sm text-ink placeholder:text-muted focus:border-accent focus:outline-none"
+                />
+                <Button
+                  size="sm"
+                  disabled={asking || !promptInput.trim()}
+                  onClick={() => void handleDirectAsk()}
+                >
+                  {asking ? "Thinking..." : "Ask AI"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => void commands.assistantToggleVoice()}
+                >
+                  Toggle Voice
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => void handleSpeakReply()}
+                >
+                  Speak Reply
+                </Button>
+              </div>
+              {askError && (
+                <p role="alert" className="rounded-lg border border-error/30 bg-error/10 px-3 py-2 text-xs text-error">
+                  {askError}
+                </p>
+              )}
+              {replyText && (
+                <div
+                  data-testid="assistant-direct-reply"
+                  className="rounded-xl border border-hairline bg-surface-muted px-3.5 py-2.5 text-sm text-ink whitespace-pre-wrap"
+                >
+                  {replyText}
+                </div>
+              )}
+              {ttsStatus && (
+                <p className="text-xs text-muted">{ttsStatus}</p>
+              )}
+            </div>
+          </SettingsGroup>
 
           <SettingsGroup className="mt-6">
             <SettingContainer

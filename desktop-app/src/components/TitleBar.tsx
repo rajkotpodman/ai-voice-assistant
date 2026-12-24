@@ -81,20 +81,24 @@ export const TitleBar: React.FC = () => {
 
   return (
     <div
-      data-tauri-drag-region
-      onDoubleClick={handleTitleBarDoubleClick}
       className={`relative z-20 flex items-center justify-between h-11 shrink-0 bg-canvas-soft ${
         isMac ? "pl-[78px] pr-3" : "ps-3.5 pe-2"
       }`}
     >
-      {/* Brand wordmark. pointer-events-none keeps the strip draggable. */}
-      <div className="flex items-center pointer-events-none select-none">
-        <Wordmark className="text-base" />
+      {/* Drag region is scoped strictly to the brand/spacer area so window controls are never blocked. */}
+      <div
+        data-tauri-drag-region
+        onDoubleClick={handleTitleBarDoubleClick}
+        className="flex flex-1 h-full items-center select-none"
+      >
+        <div className="flex items-center pointer-events-none select-none">
+          <Wordmark className="text-base" />
+        </div>
       </div>
 
       {/* Windows/Linux use these controls; macOS keeps native traffic lights. */}
       {!isMac && (
-        <div className="flex items-center gap-0.5">
+        <div data-tauri-drag-region="false" className="relative z-30 flex items-center gap-0.5">
           <button
             type="button"
             aria-label={t("window.minimize")}
