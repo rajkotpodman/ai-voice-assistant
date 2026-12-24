@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { isRealTauri } from "@/lib/runtime";
 import "./FloatingRobotHud.css";
 
 export interface AuditEntry {
@@ -61,6 +62,13 @@ export const FloatingRobotHud: React.FC = () => {
         }
       })
       .catch(() => {});
+
+    // Connect to local Python AI-Brain & Android Bridge only inside real Tauri desktop
+    if (!isRealTauri()) {
+      setNetworkMode("OFFLINE");
+      setAndroidConnected(false);
+      return;
+    }
 
     // Connect to Python AI-Brain status badge WebSocket
     let ws: WebSocket | null = null;

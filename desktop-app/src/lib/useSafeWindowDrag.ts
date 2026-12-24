@@ -1,6 +1,7 @@
 import { useEffect, type MouseEvent as ReactMouseEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { isRealTauri } from "@/lib/runtime";
 
 /** Pixels the pointer must travel while held before a window drag begins. */
 const DRAG_THRESHOLD_PX = 4;
@@ -93,6 +94,7 @@ export function isDragSurface(target: EventTarget | null): boolean {
  * backend that does not have the command yet.
  */
 function beginWindowMove(systemMove: boolean): void {
+  if (!isRealTauri()) return;
   const appWindow = getCurrentWindow();
   if (IS_WINDOWS) {
     void invoke("start_window_drag", { system: systemMove }).catch(() =>
@@ -194,6 +196,7 @@ export function createDragGesture(options: { maximizeOnDoubleClick: boolean }) {
 export function useSafeWindowDrag(options: SafeWindowDragOptions = {}): void {
   const { systemMove = false, maximizeOnDoubleClick = false } = options;
   useEffect(() => {
+    if (!isRealTauri()) return;
     const gesture = createDragGesture({ maximizeOnDoubleClick });
 
     const onMouseDown = (event: MouseEvent) => {
@@ -285,6 +288,7 @@ export function beginSafeResize(
     )
       return;
     finish();
+    if (!isRealTauri()) return;
     if (IS_WINDOWS) {
       // The backend only enters the resize loop while the button is still
       // physically down (see `start_window_resize`).

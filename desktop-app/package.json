@@ -4,10 +4,9 @@
   "version": "2.2.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
+    "dev": "vite --host 0.0.0.0 --port 3000",
     "build": "tsc && vite build",
-    "preview": "vite preview",
-    "test": "bun test src",
+    "preview": "vite preview --host 0.0.0.0 --port 3000",
     "tauri": "tauri",
     "lint": "eslint src",
     "lint:fix": "eslint src --fix",
@@ -15,9 +14,7 @@
     "format:check": "prettier --check . && cd src-tauri && cargo fmt -- --check",
     "format:frontend": "prettier --write .",
     "format:backend": "cd src-tauri && cargo fmt",
-    "install:arch": "bash scripts/install-arch.sh",
-    "check:translations": "bun scripts/check-translations.ts",
-    "postinstall": "bun scripts/check-nix-deps.ts"
+    "install:arch": "bash scripts/install-arch.sh"
   },
   "dependencies": {
     "@fontsource-variable/inter": "^5.2.8",

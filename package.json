@@ -1,0 +1,21 @@
+{
+  "name": "ai-voice-assistant",
+  "private": true,
+  "version": "2.2.0",
+  "workspaces": [
+    "desktop-app"
+  ],
+  "type": "module",
+  "scripts": {
+    "dev": "tsx server.ts",
+    "start": "node server.ts",
+    "build": "npm run build --workspace=speakoflow",
+    "preview": "npm run preview --workspace=speakoflow",
+    "lint": "npm run lint --workspace=speakoflow"
+  },
+  "dependencies": {
+    "@types/express": "^5.0.6",
+    "express": "^5.3.0",
+    "tsx": "^4.23.16"
+  }
+}

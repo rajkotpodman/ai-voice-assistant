@@ -6,7 +6,12 @@ from typing import Any, Dict, Optional
 
 import httpx
 
-from ai_brain.config import BrainConfig
+from ai_brain.config import (
+    KOKORO_DEFAULT_BASE_URL,
+    OLLAMA_DEFAULT_BASE_URL,
+    BrainConfig,
+    ensure_v1_base_url,
+)
 from ai_brain.online_gemini_live import SYSTEM_INSTRUCTION
 from ai_brain.tool_bridge import TOOL_DECLARATIONS, PCActionBridge
 
@@ -43,7 +48,7 @@ class OfflineVoiceAgent:
 
     def reason_and_act(self, user_text: str, uia_summary: str = "") -> Dict[str, Any]:
         """Run local Ollama qwen2.5:3b reasoning and dispatch any requested PC Robot tool."""
-        endpoint = f"{self.config.ollama_base_url.rstrip('/')}/chat/completions"
+        endpoint = f"{ensure_v1_base_url(self.config.ollama_base_url, OLLAMA_DEFAULT_BASE_URL)}/chat/completions"
         tools = [{"type": "function", "function": t} for t in TOOL_DECLARATIONS]
         messages = [
             {"role": "system", "content": SYSTEM_INSTRUCTION},
@@ -84,7 +89,7 @@ class OfflineVoiceAgent:
 
     def synthesize_speech(self, text: str, output_wav: Path) -> Path:
         """Synthesize reply audio via local remsky/Kokoro-FastAPI on CPU."""
-        endpoint = f"{self.config.kokoro_base_url.rstrip('/')}/audio/speech"
+        endpoint = f"{ensure_v1_base_url(self.config.kokoro_base_url, KOKORO_DEFAULT_BASE_URL)}/audio/speech"
         with httpx.Client(timeout=30.0) as client:
             resp = client.post(
                 endpoint,

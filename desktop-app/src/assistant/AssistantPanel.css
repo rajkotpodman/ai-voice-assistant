@@ -1568,6 +1568,11 @@
   user-select: none;
 }
 
+.assistant-preview-stack.assistant-preview-interactive {
+  pointer-events: auto;
+  user-select: text;
+}
+
 .assistant-preview-stack .qa-surface {
   animation: none;
   /* No live backdrop blur in the preview: nothing moves behind it, so blurring

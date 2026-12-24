@@ -66,6 +66,9 @@ if (readme && typeof caches !== "undefined") {
 // keys, which have a main key and so no hands-free key.
 const previewOs = params.get("os") === "linux" ? "linux" : "windows";
 
+// Flag used by `src/lib/runtime.ts` to distinguish browser preview from real Tauri 2.
+(window as unknown as Record<string, unknown>).__SPEAKOFLOW_PREVIEW__ = true;
+
 (window as unknown as Record<string, unknown>).__TAURI_OS_PLUGIN_INTERNALS__ =
   previewOs === "linux"
     ? {
@@ -2153,7 +2156,157 @@ const handlers: Record<string, (args: Json) => unknown> = {
     void emit("meeting-state", liveState());
     return null;
   },
+  // In-memory mocks for FloatingRobotHud pc_robot_* Tauri commands
+  pc_robot_get_screen_watching: () => pcRobotState.watchingScreen,
+  pc_robot_set_screen_watching: ({ enabled }) => {
+    pcRobotState.watchingScreen = Boolean(enabled);
+    return pcRobotState.watchingScreen;
+  },
+  pc_robot_kill_switch_status: () => pcRobotState.halted,
+  pc_robot_trigger_kill_switch: () => {
+    pcRobotState.halted = true;
+    return null;
+  },
+  pc_robot_reset_kill_switch: () => {
+    pcRobotState.halted = false;
+    return null;
+  },
+  pc_robot_load_byo_settings: () => ({
+    has_gemini_key: pcRobotState.hasGeminiKey,
+    has_groq_key: pcRobotState.hasGroqKey,
+    ollama_url: pcRobotState.ollamaUrl,
+    kokoro_url: pcRobotState.kokoroUrl,
+  }),
+  pc_robot_save_byo_settings: ({ input }) => {
+    const data = (input ?? {}) as Json;
+    if (typeof data.gemini_api_key === "string" && data.gemini_api_key.trim()) {
+      pcRobotState.hasGeminiKey = true;
+    }
+    if (typeof data.groq_api_key === "string" && data.groq_api_key.trim()) {
+      pcRobotState.hasGroqKey = true;
+    }
+    if (typeof data.ollama_url === "string" && data.ollama_url.trim()) {
+      pcRobotState.ollamaUrl = data.ollama_url.trim();
+    }
+    if (typeof data.kokoro_url === "string" && data.kokoro_url.trim()) {
+      pcRobotState.kokoroUrl = data.kokoro_url.trim();
+    }
+    return {
+      has_gemini_key: pcRobotState.hasGeminiKey,
+      has_groq_key: pcRobotState.hasGroqKey,
+      ollama_url: pcRobotState.ollamaUrl,
+      kokoro_url: pcRobotState.kokoroUrl,
+    };
+  },
+  pc_robot_read_audit_log: ({ limit }) => {
+    const max = typeof limit === "number" ? limit : 100;
+    return pcRobotAuditLog.slice(0, max);
+  },
+  pc_robot_replay_workflow: ({ actions }) => {
+    const list = Array.isArray(actions) ? actions : [];
+    const results = list.map((action, idx) => ({
+      success: !pcRobotState.halted,
+      detail: pcRobotState.halted ? "Halted by Kill Switch" : `Simulated step ${idx + 1}`,
+      action,
+    }));
+    if (pcRobotState.halted) {
+      return Promise.reject("Kill switch is active");
+    }
+    return results;
+  },
+  pc_robot_minimize_to_tray: () => null,
+  // Missing read-only handlers so no page/tab crashes on null
+  get_settings_notices: () => [],
+  dismiss_settings_notice: () => null,
+  get_available_typing_tools: () => [],
+  get_keyboard_implementation: () => "handy_keys",
+  get_shortcut_environment: () => ({
+    platform: previewOs,
+    session_type: null,
+    desktop: null,
+    uses_global_shortcut: true,
+    commands: [],
+  }),
+  check_apple_intelligence_available: () => false,
+  list_cloud_stt_models: () => [],
+  list_waiting_reminders: () => [],
+  list_huggingface_gguf_files: () => ({ files: [] }),
+  search_huggingface_models: () => [],
+  get_model_load_status: () => ({ status: "idle", model_id: null }),
+  get_model_info: () => null,
+  get_microphone_mode: () => false,
+  is_model_loading: () => false,
+  has_any_models_or_downloads: () => true,
+  assistant_get_conversation: () => [],
+  assistant_stop: () => null,
+  assistant_toggle_voice: () => null,
+  assistant_test_tts: () =>
+    Promise.reject(
+      "Local Kokoro TTS is not running in browser preview — using browser speechSynthesis fallback.",
+    ),
+  assistant_send_text: async ({ text }) => {
+    const prompt = typeof text === "string" ? text.trim() : "";
+    if (!prompt) {
+      void emit("assistant-error", {
+        code: "empty_prompt",
+        detail: "Please type a prompt before sending.",
+      });
+      return null;
+    }
+    try {
+      const resp = await fetch("/api/assistant/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt }),
+      });
+      const data = (await resp.json()) as {
+        reply?: string;
+        error?: string;
+        code?: string;
+      };
+      if (!resp.ok || !data.reply) {
+        void emit("assistant-error", {
+          code: data.code ?? "groq_error",
+          detail: data.error ?? `Request failed (HTTP ${resp.status}).`,
+        });
+        return null;
+      }
+      void emit("assistant-token", data.reply);
+      void emit("assistant-done", data.reply);
+    } catch (err) {
+      void emit("assistant-error", {
+        code: "network_error",
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return null;
+  },
+  // Safe window/drag mocks for browser preview
+  start_window_drag: () => null,
+  start_window_resize: () => null,
+  "plugin:window|minimize": () => null,
+  "plugin:window|toggle_maximize": () => null,
+  "plugin:window|maximize": () => null,
+  "plugin:window|unmaximize": () => null,
+  "plugin:window|close": () => null,
+  "plugin:window|hide": () => null,
+  "plugin:window|show": () => null,
+  "plugin:window|destroy": () => null,
+  "plugin:window|set_focus": () => null,
+  "plugin:window|start_dragging": () => null,
+  "plugin:window|start_resize_dragging": () => null,
 };
+
+const pcRobotState = {
+  watchingScreen: true,
+  halted: false,
+  hasGeminiKey: false,
+  hasGroqKey: false,
+  ollamaUrl: "http://localhost:11434/v1",
+  kokoroUrl: "http://localhost:8880/v1",
+};
+
+const pcRobotAuditLog: Json[] = [];
 
 mockWindows("main");
 mockConvertFileSrc("windows");

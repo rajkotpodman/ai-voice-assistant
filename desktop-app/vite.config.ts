@@ -28,26 +28,18 @@ export default defineConfig(async () => ({
         assistant: resolve(__dirname, "src/assistant/index.html"),
         reminder: resolve(__dirname, "src/reminder/index.html"),
         meeting: resolve(__dirname, "src/meeting/index.html"),
+        hud: resolve(__dirname, "hud.html"),
       },
     },
   },
 
-  // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
-  //
   // 1. prevent vite from obscuring rust errors
   clearScreen: false,
-  // 2. tauri expects a fixed port, fail if that port is not available
+  // 2. bind to 0.0.0.0:3000 for AI Studio preview environment
   server: {
-    port: 1420,
-    strictPort: true,
-    host: host || false,
-    hmr: host
-      ? {
-          protocol: "ws",
-          host,
-          port: 1421,
-        }
-      : undefined,
+    port: 3000,
+    host: host || "0.0.0.0",
+    allowedHosts: true,
     watch: {
       // 3. tell vite to ignore watching `src-tauri`
       ignored: ["**/src-tauri/**"],

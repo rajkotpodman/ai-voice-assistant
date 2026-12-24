@@ -152,24 +152,87 @@ export const PanelPreview: React.FC<{
 }> = ({ fontSize, opacity }) => {
   const { t } = useTranslation();
   const fs = FONT_SIZES[fontSize] ?? FONT_SIZES.medium;
-  const inert = {
-    input: "",
-    onInputChange: noop,
-    onSubmit: noop,
-    onClose: noop,
-    onCancel: noop,
-    onStop: noop,
-    onRetry: noop,
-    onInsert: async () => false,
-    notice: null,
-    error: null,
-    screen: false,
+  const [input, setInput] = useState("");
+  const [question, setQuestion] = useState(
+    t("settings.assistant.appearance.previewUser"),
+  );
+  const [answer, setAnswer] = useState(
+    t("settings.assistant.appearance.previewAssistant"),
+  );
+  const [phase, setPhase] = useState<"done" | "answering" | "error">("done");
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const ask = async (rawPrompt: string) => {
+    const prompt = rawPrompt.trim();
+    if (!prompt || phase === "answering") return;
+    setQuestion(prompt);
+    setAnswer("");
+    setError(null);
+    setNotice(null);
+    setPhase("answering");
+    setInput("");
+
+    try {
+      const resp = await fetch("/api/assistant/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt }),
+      });
+      const contentType = resp.headers.get("content-type") ?? "";
+      if (contentType.includes("application/json")) {
+        const data = (await resp.json()) as {
+          reply?: string;
+          model?: string;
+          error?: string;
+        };
+        if (!resp.ok || !data.reply) {
+          setError(data.error || `Request failed (HTTP ${resp.status}).`);
+          setPhase("error");
+          return;
+        }
+        setAnswer(data.reply);
+        setNotice(data.model ? `Replied via ${data.model}` : null);
+        setPhase("done");
+        return;
+      }
+      throw new Error("Assistant API unavailable.");
+    } catch (err) {
+      try {
+        const res = await commands.assistantSendText(prompt);
+        if (res.status === "ok") {
+          setNotice("Sent to desktop assistant.");
+          setPhase("done");
+          return;
+        }
+      } catch {
+        // show original error below
+      }
+      setError(
+        err instanceof Error ? err.message : "Could not reach assistant API.",
+      );
+      setPhase("error");
+    }
+  };
+
+  const handleInsert = async (text: string): Promise<boolean> => {
+    if (!text.trim()) return false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        setNotice("Copied to clipboard (Insert pastes into active app on desktop).");
+        return true;
+      }
+    } catch {
+      // ignore clipboard errors
+    }
+    setNotice("On desktop Tauri, Insert types the reply into your active app.");
+    return false;
   };
 
   return (
     <div
       className="assistant-scope assistant-preview"
-      aria-hidden="true"
       style={
         {
           "--as-msg-font": fs,
@@ -177,27 +240,52 @@ export const PanelPreview: React.FC<{
         } as React.CSSProperties
       }
     >
-      {/* The two shapes the surface takes, in the order they happen: the pill a
-          question opens in, and the card the answer unfolds into. */}
-      <div className="assistant-preview-stack">
+      <div className="assistant-preview-stack assistant-preview-interactive">
+        {/* Interactive prompt bar so users can type directly inside the floating panel */}
         <QuickAsk
-          {...inert}
-          phase="listening"
-          status={t("assistant.status.listening")}
-          levels={PREVIEW_LEVELS}
+          phase="prompt"
+          status=""
           question=""
           answer=""
           selectionChars={0}
+          screen={false}
+          error={null}
+          notice={null}
           canRetry={false}
+          input={input}
+          onInputChange={setInput}
+          onSubmit={() => void ask(input)}
+          onClose={() => setInput("")}
+          onCancel={() => setInput("")}
+          onStop={noop}
+          onRetry={noop}
+          onInsert={handleInsert}
         />
+        {/* Live answer card */}
         <QuickAsk
-          {...inert}
-          phase="done"
-          status=""
-          question={t("settings.assistant.appearance.previewUser")}
-          answer={t("settings.assistant.appearance.previewAssistant")}
+          phase={phase}
+          status={phase === "answering" ? "Thinking via Groq..." : ""}
+          question={question}
+          answer={answer}
           selectionChars={0}
-          canRetry={false}
+          screen={false}
+          error={error}
+          notice={notice}
+          canRetry={Boolean(question.trim())}
+          input=""
+          onInputChange={noop}
+          onSubmit={noop}
+          onClose={() => {
+            setQuestion(t("settings.assistant.appearance.previewUser"));
+            setAnswer(t("settings.assistant.appearance.previewAssistant"));
+            setError(null);
+            setNotice(null);
+            setPhase("done");
+          }}
+          onCancel={() => setPhase("done")}
+          onStop={() => setPhase("done")}
+          onRetry={() => void ask(question)}
+          onInsert={handleInsert}
         />
       </div>
     </div>
