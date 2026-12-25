@@ -134,6 +134,15 @@ class BrainConfig(BaseModel):
     call_greeting: str = Field(
         default_factory=lambda: _env_or_default("CALL_GREETING", CALL_GREETING_DEFAULT)
     )
+    firecrawl_api_key: str = Field(
+        default_factory=lambda: os.environ.get("FIRECRAWL_API_KEY", "").strip()
+    )
+    enable_fs_tool: bool = Field(
+        default_factory=lambda: _env_bool("ENABLE_FS_TOOL", True)
+    )
+    enable_web_tool: bool = Field(
+        default_factory=lambda: _env_bool("ENABLE_WEB_TOOL", True)
+    )
     brain_ws_host: str = "127.0.0.1"
     brain_ws_port: int = 8765
     logs_dir: Path = Field(

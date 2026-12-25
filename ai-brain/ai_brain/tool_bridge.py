@@ -176,6 +176,9 @@ def requires_verbal_confirmation(tool_name: str, args: Dict[str, Any]) -> Option
     if tool_name == "unicode_paste" and bool(args.get("is_send_message")):
         preview = str(args.get("text", ""))[:40]
         return f"Should I paste and send the message '{preview}'? Please confirm verbally."
+    if tool_name == "fs_move" and bool(args.get("overwrite")):
+        dst = Path(str(args.get("dst", "")).strip()).name or str(args.get("dst", ""))
+        return f"'{dst}' may already exist. Should I overwrite it? Please confirm verbally."
     if tool_name == "press_shortcut":
         keys = [str(k).upper() for k in (args.get("keys") or [])]
         if "DELETE" in keys or ("CTRL" in keys and "ENTER" in keys and bool(args.get("is_send_message"))):

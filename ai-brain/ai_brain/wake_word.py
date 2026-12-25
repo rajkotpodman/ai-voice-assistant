@@ -127,6 +127,18 @@ def normalize_voice_prefs(
     default_use_scrcpy = _coerce_bool(
         base.get("useScrcpy", base.get("use_scrcpy")), False
     )
+    default_enable_fs_tool = _coerce_bool(
+        base.get("enableFsTool", base.get("enable_fs_tool")), True
+    )
+    default_enable_web_tool = _coerce_bool(
+        base.get("enableWebTool", base.get("enable_web_tool")), True
+    )
+    default_allowed_roots_raw = base.get("allowedRoots", base.get("allowed_roots"))
+    default_allowed_roots = (
+        [str(p).strip() for p in default_allowed_roots_raw if str(p).strip()][:10]
+        if isinstance(default_allowed_roots_raw, list)
+        else []
+    )
 
     raw_enabled = src.get("wakeWordEnabled", src.get("wake_word_enabled"))
     raw_model = src.get("wakeWordModel", src.get("wake_word_model"))
@@ -137,8 +149,17 @@ def normalize_voice_prefs(
     raw_phone_mode = src.get("preferredPhoneMode", src.get("preferred_phone_mode"))
     raw_answer_delay = src.get("autoAnswerDelaySec", src.get("auto_answer_delay_sec"))
     raw_use_scrcpy = src.get("useScrcpy", src.get("use_scrcpy"))
+    raw_enable_fs_tool = src.get("enableFsTool", src.get("enable_fs_tool"))
+    raw_enable_web_tool = src.get("enableWebTool", src.get("enable_web_tool"))
+    raw_allowed_roots = src.get("allowedRoots", src.get("allowed_roots"))
 
-    return {
+    allowed_roots = (
+        [str(p).strip() for p in raw_allowed_roots if str(p).strip()][:10]
+        if isinstance(raw_allowed_roots, list)
+        else default_allowed_roots
+    )
+
+    result: Dict[str, Any] = {
         "wakeWordEnabled": _coerce_bool(raw_enabled, default_enabled) if raw_enabled is not None else default_enabled,
         "wakeWordModel": normalize_wake_word_model(raw_model, default_model) if raw_model is not None else default_model,
         "wakeWordThreshold": round(
@@ -168,7 +189,20 @@ def normalize_voice_prefs(
             if raw_use_scrcpy is not None
             else default_use_scrcpy
         ),
+        "enableFsTool": (
+            _coerce_bool(raw_enable_fs_tool, default_enable_fs_tool)
+            if raw_enable_fs_tool is not None
+            else default_enable_fs_tool
+        ),
+        "enableWebTool": (
+            _coerce_bool(raw_enable_web_tool, default_enable_web_tool)
+            if raw_enable_web_tool is not None
+            else default_enable_web_tool
+        ),
     }
+    if allowed_roots:
+        result["allowedRoots"] = allowed_roots
+    return result
 
 
 def load_voice_prefs(

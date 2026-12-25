@@ -55,6 +55,9 @@ interface VoicePrefs {
   preferredPhoneMode: PhoneMode;
   autoAnswerDelaySec: number;
   useScrcpy: boolean;
+  enableFsTool: boolean;
+  enableWebTool: boolean;
+  allowedRoots?: string[];
 }
 
 const GROQ_CHAT_MODELS = [
@@ -100,6 +103,7 @@ function getRuntimeConfig() {
       "PC_ROBOT_BRIDGE_URL",
       DEFAULT_PC_ROBOT_BRIDGE_URL,
     ),
+    firecrawlApiKey: (process.env.FIRECRAWL_API_KEY ?? "").trim(),
   };
 }
 
@@ -195,6 +199,8 @@ function getDefaultVoicePrefs(): VoicePrefs {
       clampNumber(process.env.AUTO_ANSWER_DELAY_SEC, 0, 15, DEFAULT_AUTO_ANSWER_DELAY_SEC),
     ),
     useScrcpy: parseBoolEnv("USE_SCRCPY", false),
+    enableFsTool: parseBoolEnv("ENABLE_FS_TOOL", true),
+    enableWebTool: parseBoolEnv("ENABLE_WEB_TOOL", true),
   };
 }
 
@@ -233,6 +239,16 @@ function loadVoicePrefs(): VoicePrefs {
         clampNumber(raw.autoAnswerDelaySec, 0, 15, defaults.autoAnswerDelaySec),
       ),
       useScrcpy: typeof raw.useScrcpy === "boolean" ? raw.useScrcpy : defaults.useScrcpy,
+      enableFsTool: typeof raw.enableFsTool === "boolean" ? raw.enableFsTool : defaults.enableFsTool,
+      enableWebTool: typeof raw.enableWebTool === "boolean" ? raw.enableWebTool : defaults.enableWebTool,
+      ...(Array.isArray(raw.allowedRoots)
+        ? {
+            allowedRoots: raw.allowedRoots
+              .map((p) => String(p ?? "").trim())
+              .filter(Boolean)
+              .slice(0, 10),
+          }
+        : {}),
     };
   } catch {
     return defaults;
@@ -263,12 +279,19 @@ app.get("/api/config/status", (_req: Request, res: Response) => {
     preferredPhoneMode: voice.preferredPhoneMode,
     autoAnswerDelaySec: voice.autoAnswerDelaySec,
     useScrcpy: voice.useScrcpy,
+    enableFsTool: voice.enableFsTool,
+    enableWebTool: voice.enableWebTool,
+    firecrawlConfigured: cfg.firecrawlApiKey.length > 0,
   });
 });
 
 // Wake Word & Midnight Whisper Mode preferences (persisted in logs/voice_prefs.json)
 app.get("/api/voice/prefs", (_req: Request, res: Response) => {
-  res.json(computeWhisperProfile(loadVoicePrefs()));
+  const cfg = getRuntimeConfig();
+  res.json({
+    ...computeWhisperProfile(loadVoicePrefs()),
+    firecrawlConfigured: cfg.firecrawlApiKey.length > 0,
+  });
 });
 
 app.post(
@@ -311,9 +334,18 @@ app.post(
           ? Math.round(clampNumber(body.autoAnswerDelaySec, 0, 15, current.autoAnswerDelaySec))
           : current.autoAnswerDelaySec,
       useScrcpy: typeof body.useScrcpy === "boolean" ? body.useScrcpy : current.useScrcpy,
+      enableFsTool:
+        typeof body.enableFsTool === "boolean" ? body.enableFsTool : current.enableFsTool,
+      enableWebTool:
+        typeof body.enableWebTool === "boolean" ? body.enableWebTool : current.enableWebTool,
+      ...(current.allowedRoots ? { allowedRoots: current.allowedRoots } : {}),
     };
     writeJsonAtomic(VOICE_PREFS_FILE, next);
-    res.json(computeWhisperProfile(next));
+    const cfg = getRuntimeConfig();
+    res.json({
+      ...computeWhisperProfile(next),
+      firecrawlConfigured: cfg.firecrawlApiKey.length > 0,
+    });
   },
 );
 

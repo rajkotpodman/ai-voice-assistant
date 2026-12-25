@@ -112,6 +112,9 @@ export const FloatingRobotHud: React.FC = () => {
   const [wakeWordModel, setWakeWordModel] = useState("hey_jarvis");
   const [whisperMode, setWhisperMode] = useState<"auto" | "on" | "off">("auto");
   const [whisperActive, setWhisperActive] = useState(false);
+  const [enableFsTool, setEnableFsTool] = useState(true);
+  const [enableWebTool, setEnableWebTool] = useState(true);
+  const [firecrawlConfigured, setFirecrawlConfigured] = useState(false);
 
   // BYO-Key Settings (stored in OS keychain, never hardcoded)
   const [geminiKey, setGeminiKey] = useState("");
@@ -170,6 +173,11 @@ export const FloatingRobotHud: React.FC = () => {
           setPhoneMode(vpRes.preferredPhoneMode);
         }
         if (typeof vpRes.useScrcpy === "boolean") setUseScrcpy(vpRes.useScrcpy);
+        if (typeof vpRes.enableFsTool === "boolean") setEnableFsTool(vpRes.enableFsTool);
+        if (typeof vpRes.enableWebTool === "boolean") setEnableWebTool(vpRes.enableWebTool);
+        if (typeof vpRes.firecrawlConfigured === "boolean") {
+          setFirecrawlConfigured(vpRes.firecrawlConfigured);
+        }
       }
     } catch {
       // Safe fallback outside Express API
@@ -237,6 +245,15 @@ export const FloatingRobotHud: React.FC = () => {
             }
             if (typeof data.use_scrcpy === "boolean") {
               setUseScrcpy(data.use_scrcpy);
+            }
+            if (typeof data.enable_fs_tool === "boolean") {
+              setEnableFsTool(data.enable_fs_tool);
+            }
+            if (typeof data.enable_web_tool === "boolean") {
+              setEnableWebTool(data.enable_web_tool);
+            }
+            if (typeof data.firecrawl_configured === "boolean") {
+              setFirecrawlConfigured(data.firecrawl_configured);
             }
             if (data.phone_link && typeof data.phone_link.label === "string") {
               setPhoneStatus(data.phone_link.label);
@@ -492,6 +509,36 @@ export const FloatingRobotHud: React.FC = () => {
       } catch {
         // ignore in standalone preview
       }
+    }
+  };
+
+  const toggleFsTool = async () => {
+    const next = !enableFsTool;
+    setEnableFsTool(next);
+    if (brainWs && brainWs.readyState === WebSocket.OPEN) {
+      brainWs.send(JSON.stringify({ type: "set_tool_prefs", enableFsTool: next }));
+    }
+    if (!isRealTauri()) {
+      await fetch("/api/voice/prefs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enableFsTool: next }),
+      }).catch(() => {});
+    }
+  };
+
+  const toggleWebTool = async () => {
+    const next = !enableWebTool;
+    setEnableWebTool(next);
+    if (brainWs && brainWs.readyState === WebSocket.OPEN) {
+      brainWs.send(JSON.stringify({ type: "set_tool_prefs", enableWebTool: next }));
+    }
+    if (!isRealTauri()) {
+      await fetch("/api/voice/prefs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enableWebTool: next }),
+      }).catch(() => {});
     }
   };
 
@@ -942,6 +989,28 @@ export const FloatingRobotHud: React.FC = () => {
                     <span>
                       Whisper: {whisperMode === "auto" ? "Auto" : whisperMode === "on" ? "On" : "Off"}
                     </span>
+                  </button>
+                  <button
+                    className="privacy-dot-btn"
+                    onClick={() => void toggleFsTool()}
+                    title="Local File Search (Desktop, Documents, Downloads)"
+                  >
+                    <span className={`privacy-dot ${enableFsTool ? "" : "paused"}`} />
+                    <span>File Search: {enableFsTool ? "On" : "Off"}</span>
+                  </button>
+                  <button
+                    className="privacy-dot-btn"
+                    onClick={() => void toggleWebTool()}
+                    title={
+                      firecrawlConfigured
+                        ? "Live Web Search & Scrape via Firecrawl"
+                        : "Firecrawl API key not configured (set FIRECRAWL_API_KEY in .env)"
+                    }
+                  >
+                    <span
+                      className={`privacy-dot ${enableWebTool && firecrawlConfigured ? "" : "paused"}`}
+                    />
+                    <span>Web Search (Firecrawl): {enableWebTool ? "On" : "Off"}</span>
                   </button>
                 </div>
                 {phonePrompt && (

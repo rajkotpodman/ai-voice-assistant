@@ -111,6 +111,52 @@ def _clean_spoken_phone_reply(text: str) -> str:
     return cleaned
 
 
+_FS_TOOL_TEXT_RE = re.compile(
+    r"\b(?:"
+    r"file|files|folder|folders|directory|directories|desktop|documents|downloads|"
+    r"find\s+(?:my\s+|the\s+)?|search\s+(?:my\s+|for\s+)?(?:file|files|folder|pdf|doc|txt|md|mp3|csv|xlsx|docx)|"
+    r"read\s+(?:the\s+|my\s+)?(?:file|note|notes|readme|log|txt|md|code|script)|"
+    r"move|organize|organise|rename|sort\s+(?:my\s+)?files|"
+    r"\.(?:txt|md|pdf|docx|xlsx|csv|json|py|ts|js|mp3|mp4|wav|png|jpg|zip)\b"
+    r")\b",
+    re.I,
+)
+_WEB_TOOL_TEXT_RE = re.compile(
+    r"\b(?:"
+    r"web|internet|online|google|browse|website|webpage|page|url|link|scrape|fetch|"
+    r"search\s+(?:the\s+)?(?:web|online|internet|for)|look\s+up|"
+    r"latest|news|weather|price|stock|score|today|current|live|release\s+notes|docs?"
+    r")\b|https?://",
+    re.I,
+)
+_FS_TOOL_NAMES = frozenset({"fs_search", "fs_read_text", "fs_move"})
+_WEB_TOOL_NAMES = frozenset({"web_search", "web_scrape"})
+
+
+def select_optional_tools(
+    user_text: str,
+    *,
+    call_mode: bool = False,
+    enable_fs_tool: bool = True,
+    enable_web_tool: bool = True,
+    firecrawl_configured: bool = False,
+) -> List[Dict[str, Any]]:
+    """Lazily return ONLY the relevant optional tool schemas for this turn (zero Call Mode load)."""
+    if call_mode:
+        return []
+    selected: List[Dict[str, Any]] = []
+    text = user_text or ""
+    if enable_fs_tool and _FS_TOOL_TEXT_RE.search(text):
+        from ai_brain.tools_fs import FS_TOOL_DECLARATIONS
+
+        selected.extend(FS_TOOL_DECLARATIONS)
+    if enable_web_tool and firecrawl_configured and _WEB_TOOL_TEXT_RE.search(text):
+        from ai_brain.tools_web import WEB_TOOL_DECLARATIONS
+
+        selected.extend(WEB_TOOL_DECLARATIONS)
+    return selected
+
+
 _MAX_TOOL_TURNS = 6
 _MAX_HISTORY_MESSAGES = 12
 _AFFIRMATIVE_RE = re.compile(
@@ -172,6 +218,8 @@ class AIBrainService:
                 "preferredPhoneMode": self.config.preferred_phone_mode,
                 "autoAnswerDelaySec": self.config.auto_answer_delay_sec,
                 "useScrcpy": self.config.use_scrcpy,
+                "enableFsTool": self.config.enable_fs_tool,
+                "enableWebTool": self.config.enable_web_tool,
             },
         )
         self.config.wake_word_enabled = bool(persisted_prefs["wakeWordEnabled"])
@@ -183,6 +231,9 @@ class AIBrainService:
         self.config.preferred_phone_mode = persisted_prefs["preferredPhoneMode"]
         self.config.auto_answer_delay_sec = int(persisted_prefs["autoAnswerDelaySec"])
         self.config.use_scrcpy = bool(persisted_prefs["useScrcpy"])
+        self.config.enable_fs_tool = bool(persisted_prefs["enableFsTool"])
+        self.config.enable_web_tool = bool(persisted_prefs["enableWebTool"])
+        self._allowed_roots: List[str] = list(persisted_prefs.get("allowedRoots") or [])
 
         self.wake_word = WakeWordDetector(
             model_name=self.config.wake_word_model,
@@ -286,6 +337,9 @@ class AIBrainService:
             "preferred_phone_mode": self.config.preferred_phone_mode,
             "auto_answer_delay_sec": int(self.config.auto_answer_delay_sec),
             "use_scrcpy": bool(self.config.use_scrcpy),
+            "enable_fs_tool": bool(self.config.enable_fs_tool),
+            "enable_web_tool": bool(self.config.enable_web_tool),
+            "firecrawl_configured": bool(self._get_firecrawl_api_key()),
             "call_mode": bool(self.call_mode),
             "phone_link": dict(self.phone_link_status),
         }
@@ -353,23 +407,42 @@ class AIBrainService:
         self._broadcast_ws_event({"type": "phone_link_status", **self.phone_link_status, "call_mode": False})
         return summary_text
 
-    def _persist_voice_prefs(self) -> None:
-        """Persist current Wake Word, Whisper Mode, and Phone Link toggles to logs/voice_prefs.json."""
+    def _get_firecrawl_api_key(self) -> str:
+        """Read FIRECRAWL_API_KEY from env/config or optional logs/voice_prefs.json (never logged or returned)."""
+        key = (self.config.firecrawl_api_key or os.environ.get("FIRECRAWL_API_KEY", "")).strip()
+        if key:
+            return key
         try:
-            save_voice_prefs(
-                self.config.logs_dir,
-                {
-                    "wakeWordEnabled": bool(self.config.wake_word_enabled),
-                    "wakeWordModel": self.config.wake_word_model,
-                    "wakeWordThreshold": float(self.config.wake_word_threshold),
-                    "whisperMode": self.config.whisper_mode,
-                    "whisperVolume": float(self.config.whisper_volume),
-                    "autoConnectPhone": bool(self.config.auto_connect_phone),
-                    "preferredPhoneMode": self.config.preferred_phone_mode,
-                    "autoAnswerDelaySec": int(self.config.auto_answer_delay_sec),
-                    "useScrcpy": bool(self.config.use_scrcpy),
-                },
-            )
+            prefs_path = Path(self.config.logs_dir) / "voice_prefs.json"
+            if prefs_path.is_file():
+                parsed = json.loads(prefs_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    raw = str(parsed.get("firecrawlApiKey") or parsed.get("firecrawl_api_key") or "").strip()
+                    if raw:
+                        return raw
+        except Exception:
+            pass
+        return ""
+
+    def _persist_voice_prefs(self) -> None:
+        """Persist current Wake Word, Whisper Mode, Phone Link, and tool toggles to logs/voice_prefs.json."""
+        try:
+            payload: Dict[str, Any] = {
+                "wakeWordEnabled": bool(self.config.wake_word_enabled),
+                "wakeWordModel": self.config.wake_word_model,
+                "wakeWordThreshold": float(self.config.wake_word_threshold),
+                "whisperMode": self.config.whisper_mode,
+                "whisperVolume": float(self.config.whisper_volume),
+                "autoConnectPhone": bool(self.config.auto_connect_phone),
+                "preferredPhoneMode": self.config.preferred_phone_mode,
+                "autoAnswerDelaySec": int(self.config.auto_answer_delay_sec),
+                "useScrcpy": bool(self.config.use_scrcpy),
+                "enableFsTool": bool(self.config.enable_fs_tool),
+                "enableWebTool": bool(self.config.enable_web_tool),
+            }
+            if self._allowed_roots:
+                payload["allowedRoots"] = list(self._allowed_roots)
+            save_voice_prefs(self.config.logs_dir, payload)
         except Exception as exc:
             print(f"[AI-BRAIN] Could not save voice_prefs.json: {exc}", flush=True)
 
@@ -501,6 +574,63 @@ class AIBrainService:
                 return {"status": "ok", "watcher": w}
             except Exception as exc:
                 return {"status": "error", "error": str(exc)}
+
+        # Optional lazy-loaded local filesystem tools (disabled in Call Mode)
+        if tool_name in _FS_TOOL_NAMES:
+            if self.call_mode:
+                return {"status": "blocked", "error": "Local file tools are disabled during active phone calls."}
+            if not self.config.enable_fs_tool:
+                return {"status": "disabled", "error": "File Search tool is disabled in settings."}
+            from ai_brain import tools_fs
+
+            if tool_name == "fs_search":
+                res = tools_fs.fs_search(
+                    query=str(args.get("query") or ""),
+                    folder=args.get("folder"),
+                    max_results=int(args.get("max_results", 10)),
+                    allowed_roots=self._allowed_roots,
+                )
+            elif tool_name == "fs_read_text":
+                res = tools_fs.fs_read_text(
+                    path=str(args.get("path") or ""),
+                    max_chars=int(args.get("max_chars", 4000)),
+                    allowed_roots=self._allowed_roots,
+                )
+            else:
+                res = tools_fs.fs_move(
+                    src=str(args.get("src") or ""),
+                    dst=str(args.get("dst") or ""),
+                    overwrite=bool(confirmed or args.get("overwrite", False)),
+                    allowed_roots=self._allowed_roots,
+                )
+            self.bridge._audit(tool_name, str(args)[:120], res.get("status") == "ok", str(res.get("error") or "local fs"))
+            return res
+
+        # Optional lazy-loaded Firecrawl live web tools (disabled in Call Mode)
+        if tool_name in _WEB_TOOL_NAMES:
+            if self.call_mode:
+                return {"status": "blocked", "error": "Web search tools are disabled during active phone calls."}
+            if not self.config.enable_web_tool:
+                return {"status": "disabled", "error": "Web Search tool is disabled in settings."}
+            from ai_brain import tools_web
+
+            api_key = self._get_firecrawl_api_key()
+            if not api_key:
+                return {"status": "unavailable", "error": "Firecrawl API key not configured"}
+            if tool_name == "web_search":
+                res = tools_web.web_search(
+                    query=str(args.get("query") or ""),
+                    limit=int(args.get("limit", 3)),
+                    api_key=api_key,
+                )
+            else:
+                res = tools_web.web_scrape(
+                    url=str(args.get("url") or ""),
+                    max_chars=int(args.get("max_chars", 4000)),
+                    api_key=api_key,
+                )
+            self.bridge._audit(tool_name, str(args)[:120], res.get("status") == "ok", str(res.get("error") or "firecrawl"))
+            return res
 
         res = self.bridge.execute_tool(tool_name, args, confirmed=confirmed)
         if tool_name == "read_browser_dom" and res.get("status") == "ok":
@@ -669,6 +799,14 @@ class AIBrainService:
         ]
 
         skill_tools = self.skills.build_groq_tool_declarations()
+        optional_tools = select_optional_tools(
+            user_text,
+            call_mode=self.call_mode,
+            enable_fs_tool=bool(self.config.enable_fs_tool),
+            enable_web_tool=bool(self.config.enable_web_tool),
+            firecrawl_configured=bool(self._get_firecrawl_api_key()),
+        )
+        turn_extra_tools = skill_tools + optional_tools
         tool_results: List[Dict[str, Any]] = []
         used_model = self.config.groq_models[0]
         screenshot_taken = False
@@ -681,7 +819,7 @@ class AIBrainService:
                     response = self.groq_backup.chat_messages_with_tools(
                         messages,
                         allow_tools=True,
-                        extra_tools=skill_tools,
+                        extra_tools=turn_extra_tools,
                         require_vision=has_vision_image,
                     )
                 except Exception as vision_exc:
@@ -1510,6 +1648,17 @@ class AIBrainService:
                             )
                         if "useScrcpy" in msg or "use_scrcpy" in msg:
                             self.config.use_scrcpy = bool(msg.get("useScrcpy", msg.get("use_scrcpy")))
+                        self._persist_voice_prefs()
+                        self._broadcast_ws_event({"type": "status_badge", **self.status_badge()})
+                    elif kind == "set_tool_prefs":
+                        if "enableFsTool" in msg or "enable_fs_tool" in msg:
+                            self.config.enable_fs_tool = bool(
+                                msg.get("enableFsTool", msg.get("enable_fs_tool"))
+                            )
+                        if "enableWebTool" in msg or "enable_web_tool" in msg:
+                            self.config.enable_web_tool = bool(
+                                msg.get("enableWebTool", msg.get("enable_web_tool"))
+                            )
                         self._persist_voice_prefs()
                         self._broadcast_ws_event({"type": "status_badge", **self.status_badge()})
                     elif kind == "phone_link_event":

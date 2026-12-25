@@ -57,6 +57,9 @@ interface VoicePrefs {
   whisperActive: boolean;
   volume: number;
   rate: number;
+  enableFsTool: boolean;
+  enableWebTool: boolean;
+  firecrawlConfigured?: boolean;
 }
 
 const DEFAULT_VOICE_PREFS: VoicePrefs = {
@@ -68,6 +71,9 @@ const DEFAULT_VOICE_PREFS: VoicePrefs = {
   whisperActive: false,
   volume: 1.0,
   rate: 1.0,
+  enableFsTool: true,
+  enableWebTool: true,
+  firecrawlConfigured: false,
 };
 
 function computeLocalWhisperProfile(mode: WhisperMode, whisperVolume: number) {
@@ -265,7 +271,14 @@ export const AssistantPage: React.FC = () => {
   }, [stopAudioPlayback, stopMicResources]);
 
   const updateVoicePrefs = useCallback(
-    async (patch: Partial<Pick<VoicePrefs, "wakeWordEnabled" | "whisperMode" | "whisperVolume">>) => {
+    async (
+      patch: Partial<
+        Pick<
+          VoicePrefs,
+          "wakeWordEnabled" | "whisperMode" | "whisperVolume" | "enableFsTool" | "enableWebTool"
+        >
+      >,
+    ) => {
       setVoicePrefs((prev) => {
         const nextMode = patch.whisperMode ?? prev.whisperMode;
         const nextVol = patch.whisperVolume ?? prev.whisperVolume;
@@ -1025,6 +1038,38 @@ export const AssistantPage: React.FC = () => {
                     className="accent-accent"
                   />
                   <span>Wake Word ({voicePrefs.wakeWordModel})</span>
+                </label>
+                <label
+                  className="inline-flex items-center gap-1.5 text-xs text-muted cursor-pointer"
+                  title="Search and manage files in Desktop, Documents, and Downloads"
+                >
+                  <input
+                    type="checkbox"
+                    checked={voicePrefs.enableFsTool}
+                    onChange={(e) =>
+                      void updateVoicePrefs({ enableFsTool: e.target.checked })
+                    }
+                    className="accent-accent"
+                  />
+                  <span>File Search</span>
+                </label>
+                <label
+                  className="inline-flex items-center gap-1.5 text-xs text-muted cursor-pointer"
+                  title={
+                    voicePrefs.firecrawlConfigured
+                      ? "Live web search & scrape via Firecrawl"
+                      : "Firecrawl API key not configured (set FIRECRAWL_API_KEY in .env)"
+                  }
+                >
+                  <input
+                    type="checkbox"
+                    checked={voicePrefs.enableWebTool}
+                    onChange={(e) =>
+                      void updateVoicePrefs({ enableWebTool: e.target.checked })
+                    }
+                    className="accent-accent"
+                  />
+                  <span>Web Search (Firecrawl)</span>
                 </label>
               </div>
               {voicePrefs.whisperActive && (
