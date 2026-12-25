@@ -352,8 +352,6 @@ fn sync_windows_amber_overlay(show: bool) {
         WS_EX_TRANSPARENT, WS_POPUP,
     };
 
-    const OVERLAY_CLASS: &str = "SpeakoFlowAmberHalo";
-
     unsafe extern "system" fn wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -419,7 +417,7 @@ fn sync_windows_amber_overlay(show: bool) {
         if let Ok(hwnd) = CreateWindowExW(
             ex_style,
             w!("SpeakoFlowAmberHalo"),
-            w!(OVERLAY_CLASS),
+            w!("SpeakoFlowAmberHalo"),
             WS_POPUP,
             0,
             0,
