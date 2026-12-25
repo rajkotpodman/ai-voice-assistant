@@ -68,6 +68,8 @@ pub struct ActionResult {
 pub enum ActionError {
     #[error("Emergency Stop active (Ctrl+Shift+X Kill Switch triggered)")]
     KilledByEmergencyStop,
+    #[error("USER_CONTROL")]
+    UserControlOverride,
     #[error("Destructive command blocked without explicit approval: {0}")]
     DestructiveCommandBlocked(String),
     #[error("Action failed: {0}")]
@@ -143,6 +145,31 @@ pub fn execute_action(
         return Err(err);
     }
 
+    let is_gui_action = matches!(
+        request,
+        ActionRequest::UiaClick { .. }
+            | ActionRequest::Shortcut { .. }
+            | ActionRequest::UnicodePaste { .. }
+            | ActionRequest::RawClick { .. }
+    );
+    if is_gui_action {
+        let takeover = crate::takeover::global_takeover();
+        if takeover.begin_ai_action(&target).is_err() {
+            let err = ActionError::UserControlOverride;
+            let _ = logger.record(
+                level.as_str(),
+                &target,
+                false,
+                "USER_CONTROL: paused because user took physical control",
+                start.elapsed().as_millis() as u64,
+            );
+            return Err(err);
+        }
+        if let ActionRequest::RawClick { x, y, .. } = request {
+            takeover.set_expected_cursor(*x, *y);
+        }
+    }
+
     let exec_res: Result<String, ActionError> = match request {
         ActionRequest::CliCommand {
             command,
@@ -161,6 +188,23 @@ pub fn execute_action(
             double_click,
         } => run_l4_raw_click(*x, *y, *right_button, *double_click),
     };
+
+    if is_gui_action {
+        let takeover = crate::takeover::global_takeover();
+        let override_triggered = takeover.poll_physical_override();
+        if override_triggered {
+            let err = ActionError::UserControlOverride;
+            let _ = logger.record(
+                level.as_str(),
+                &target,
+                false,
+                "USER_CONTROL: physical mouse/keyboard interrupted action",
+                start.elapsed().as_millis() as u64,
+            );
+            return Err(err);
+        }
+        takeover.finish_ai_action();
+    }
 
     let elapsed = start.elapsed().as_millis() as u64;
     match exec_res {

@@ -444,6 +444,729 @@ app.post(
   },
 );
 
+// ---------------------------------------------------------------------------
+// PC Robot v0.2.0 API (shared workspace logs/skills.json, actions.jsonl,
+// memory.json, watchers.json, Instant Router, Browser DOM & Takeover Halo)
+// ---------------------------------------------------------------------------
+
+const LOGS_DIR = path.resolve(__dirname, "logs");
+const SKILLS_FILE = path.join(LOGS_DIR, "skills.json");
+const ACTIONS_FILE = path.join(LOGS_DIR, "actions.jsonl");
+const MEMORY_FILE = path.join(LOGS_DIR, "memory.json");
+const WATCHERS_FILE = path.join(LOGS_DIR, "watchers.json");
+
+const ALLOWED_SKILL_KINDS = new Set([
+  "cli_command",
+  "uia_click",
+  "shortcut",
+  "unicode_paste",
+]);
+
+interface RobotSkill {
+  slug: string;
+  name: string;
+  description: string;
+  trigger_phrases: string[];
+  actions: Array<Record<string, unknown>>;
+  created_at_utc: string;
+  run_count: number;
+}
+
+interface RobotMemory {
+  id: string;
+  kind: string;
+  content: string;
+  tags: string;
+  updated_at_utc: string;
+}
+
+interface RobotWatcher {
+  id: string;
+  kind: string;
+  target: string;
+  pattern: string;
+  message: string;
+  enabled: boolean;
+  triggered_count: number;
+  created_at_utc: string;
+}
+
+function slugifyName(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 48);
+}
+
+function readJsonArray<T>(filePath: string): T[] {
+  try {
+    if (!fs.existsSync(filePath)) return [];
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeJsonAtomic(filePath: string, data: unknown): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
+  fs.renameSync(tmp, filePath);
+}
+
+function appendAudit(
+  level: string,
+  target: string,
+  success: boolean,
+  detail: string,
+): void {
+  try {
+    fs.mkdirSync(LOGS_DIR, { recursive: true });
+    const row = JSON.stringify({
+      timestamp_utc: new Date().toISOString(),
+      level,
+      target,
+      success,
+      detail,
+      duration_ms: 4,
+    });
+    fs.appendFileSync(ACTIONS_FILE, `${row}\n`, "utf8");
+  } catch {
+    // Non-fatal in read-only environments
+  }
+}
+
+const takeoverState = {
+  state: "IDLE" as "IDLE" | "COUNTDOWN" | "AI_ACTIVE" | "USER_CONTROL",
+  halo_visible: false,
+  countdown_end_ms: 0,
+  current_action: null as string | null,
+  last_reason: "Ready",
+  override_count: 0,
+};
+
+function getTakeoverSnapshot() {
+  const now = Date.now();
+  if (
+    takeoverState.state === "COUNTDOWN" &&
+    now >= takeoverState.countdown_end_ms
+  ) {
+    takeoverState.state = "AI_ACTIVE";
+    takeoverState.last_reason = "Countdown finished; AI control active";
+  }
+  return {
+    state: takeoverState.state,
+    halo_visible: takeoverState.halo_visible,
+    countdown_remaining_ms:
+      takeoverState.state === "COUNTDOWN"
+        ? Math.max(0, takeoverState.countdown_end_ms - now)
+        : 0,
+    current_action: takeoverState.current_action,
+    last_reason: takeoverState.last_reason,
+    override_count: takeoverState.override_count,
+  };
+}
+
+function compileSkillCandidatesFromAudit(minRepeats = 2) {
+  const rows = (() => {
+    try {
+      if (!fs.existsSync(ACTIONS_FILE)) return [];
+      return fs
+        .readFileSync(ACTIONS_FILE, "utf8")
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => {
+          try {
+            return JSON.parse(line) as Record<string, unknown>;
+          } catch {
+            return null;
+          }
+        })
+        .filter(
+          (r): r is Record<string, unknown> =>
+            !!r &&
+            r.success === true &&
+            ["L0", "L1", "L2", "L3"].includes(String(r.level ?? "")),
+        );
+    } catch {
+      return [];
+    }
+  })();
+
+  const toAction = (entry: Record<string, unknown>) => {
+    const level = String(entry.level ?? "");
+    const target = String(entry.target ?? "");
+    if (level === "L0")
+      return { kind: "cli_command", command: target, explicit_approval: false };
+    if (level === "L1") {
+      const [win, elem] = target.split("::");
+      return {
+        kind: "uia_click",
+        element_name: elem || target,
+        window_title: win === "*" ? null : win,
+      };
+    }
+    if (level === "L2")
+      return { kind: "shortcut", keys: target.split("+").filter(Boolean) };
+    return {
+      kind: "unicode_paste",
+      text: target.replace(/^paste\(/, "").replace(/\)$/, ""),
+    };
+  };
+
+  const counts = new Map<
+    string,
+    { count: number; actions: Array<Record<string, unknown>> }
+  >();
+  for (const winLen of [2, 3]) {
+    for (let i = 0; i <= rows.length - winLen; i += 1) {
+      const slice = rows.slice(i, i + winLen);
+      const sig = slice.map((e) => `${e.level}:${e.target}`).join(" -> ");
+      const existing = counts.get(sig);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        counts.set(sig, { count: 1, actions: slice.map(toAction) });
+      }
+    }
+  }
+
+  return Array.from(counts.entries())
+    .filter(([, v]) => v.count >= minRepeats)
+    .sort((a, b) => b[1].count - a[1].count)
+    .slice(0, 5)
+    .map(([signature, v], idx) => ({
+      suggested_name: `Routine ${idx + 1}`,
+      signature,
+      occurrences: v.count,
+      actions: v.actions,
+    }));
+}
+
+const INSTANT_APPS: Record<string, { command: string; reply: string }> = {
+  chrome: { command: "start chrome", reply: "Opening Google Chrome." },
+  edge: { command: "start msedge", reply: "Opening Microsoft Edge." },
+  notepad: { command: "start notepad", reply: "Opening Notepad." },
+  calculator: { command: "start calc", reply: "Opening Calculator." },
+  calc: { command: "start calc", reply: "Opening Calculator." },
+  explorer: { command: "start explorer", reply: "Opening File Explorer." },
+  terminal: { command: "start wt", reply: "Opening Windows Terminal." },
+  vscode: { command: "start code", reply: "Opening VS Code." },
+  "vs code": { command: "start code", reply: "Opening VS Code." },
+};
+
+const INSTANT_SHORTCUTS: Array<{
+  re: RegExp;
+  keys: string[];
+  reply: string;
+}> = [
+  {
+    re: /^(?:volume\s+up|louder|awaz\s+badhao|અવાજ\s+વધારો)$/i,
+    keys: ["VOLUME_UP"],
+    reply: "Volume turned up.",
+  },
+  {
+    re: /^(?:volume\s+down|quieter|awaz\s+kam\s+karo|અવાજ\s+ઓછો\s+કરો)$/i,
+    keys: ["VOLUME_DOWN"],
+    reply: "Volume turned down.",
+  },
+  {
+    re: /^(?:mute|unmute|awaz\s+band\s+karo)$/i,
+    keys: ["VOLUME_MUTE"],
+    reply: "Audio mute toggled.",
+  },
+  {
+    re: /^(?:pause|play|pause\s+music|play\s+music)$/i,
+    keys: ["MEDIA_PLAY_PAUSE"],
+    reply: "Toggled play/pause.",
+  },
+  {
+    re: /^(?:new\s+tab|open\s+new\s+tab)$/i,
+    keys: ["CTRL", "T"],
+    reply: "Opened a new tab.",
+  },
+  {
+    re: /^(?:close\s+tab|close\s+this\s+tab)$/i,
+    keys: ["CTRL", "W"],
+    reply: "Closed the current tab.",
+  },
+  {
+    re: /^(?:take\s+(?:a\s+)?screenshot|screenshot)$/i,
+    keys: ["WIN", "SHIFT", "S"],
+    reply: "Opened screenshot tool.",
+  },
+  {
+    re: /^(?:show\s+desktop|minimize\s+all)$/i,
+    keys: ["WIN", "D"],
+    reply: "Showing desktop.",
+  },
+];
+
+function extractDomFromHtml(html: string, title = "", url = "") {
+  const elements: Array<{
+    index: number;
+    role: string;
+    text: string;
+    bounding_rect: [number, number, number, number];
+    is_enabled: boolean;
+  }> = [];
+
+  const pushEl = (role: string, rawText: string) => {
+    const clean = rawText
+      .replace(/<[^>]+>/g, " ")
+      .replace(/&amp;/g, "&")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 120);
+    if (!clean || elements.length >= 60) return;
+    elements.push({
+      index: elements.length + 1,
+      role,
+      text: clean,
+      bounding_rect: [0, 0, 100, 32],
+      is_enabled: true,
+    });
+  };
+
+  for (const m of html.matchAll(/<a\b[^>]*>([\s\S]*?)<\/a>/gi)) {
+    pushEl("link", m[1] ?? "");
+  }
+  for (const m of html.matchAll(/<button\b[^>]*>([\s\S]*?)<\/button>/gi)) {
+    pushEl("button", m[1] ?? "");
+  }
+  for (const m of html.matchAll(/<input\b([^>]*)\/?>/gi)) {
+    const attrs = m[1] ?? "";
+    const placeholder =
+      attrs.match(/(?:placeholder|aria-label|name)=["']([^"']+)["']/i)?.[1] ??
+      attrs.match(/type=["']([^"']+)["']/i)?.[1] ??
+      "input";
+    pushEl("input", placeholder);
+  }
+  for (const m of html.matchAll(/<h[1-3]\b[^>]*>([\s\S]*?)<\/h[1-3]>/gi)) {
+    pushEl("heading", m[1] ?? "");
+  }
+
+  const hay = `${title} ${url} ${elements.map((e) => e.text).join(" ")}`.toLowerCase();
+  const isCaptcha = [
+    "captcha",
+    "recaptcha",
+    "hcaptcha",
+    "turnstile",
+    "verify you are human",
+    "i'm not a robot",
+  ].some((t) => hay.includes(t));
+  const isOtp = [
+    "one-time password",
+    "verification code",
+    "enter otp",
+    "two-factor",
+  ].some((t) => hay.includes(t));
+  const isLogin = ["/login", "/signin", "sign in to", "enter your password"].some(
+    (t) => hay.includes(t),
+  );
+
+  const handoff = isCaptcha
+    ? {
+        needed: true,
+        reason: "captcha",
+        message:
+          "Hey, please solve this CAPTCHA. I will pause and resume automatically once cleared.",
+      }
+    : isOtp
+      ? {
+          needed: true,
+          reason: "otp",
+          message:
+            "Please enter your OTP or 2FA code — I'm paused and will resume after.",
+        }
+      : isLogin
+        ? {
+            needed: true,
+            reason: "login",
+            message:
+              "This page needs your login. Please sign in and I'll take over again.",
+          }
+        : { needed: false, reason: "none", message: "" };
+
+  return {
+    is_browser: true,
+    browser_name: "Chrome",
+    window_title: title || "Active Browser Tab",
+    page_url: url || null,
+    elements,
+    handoff,
+  };
+}
+
+app.get("/api/robot/takeover", (_req: Request, res: Response) => {
+  res.json(getTakeoverSnapshot());
+});
+
+app.post(
+  "/api/robot/takeover",
+  express.json({ limit: "64kb" }),
+  (req: Request, res: Response) => {
+    const mode = String(req.body?.mode ?? "status");
+    if (mode === "countdown") {
+      const secs = Math.min(10, Math.max(1, Number(req.body?.countdown_secs) || 3));
+      const label = String(req.body?.action ?? "AI L1-L4 action").slice(0, 80);
+      takeoverState.state = "COUNTDOWN";
+      takeoverState.halo_visible = true;
+      takeoverState.countdown_end_ms = Date.now() + secs * 1000;
+      takeoverState.current_action = label;
+      takeoverState.last_reason = `AI requesting control (${secs}s countdown)`;
+    } else if (mode === "override") {
+      const reason = String(req.body?.reason ?? "Physical user input").slice(0, 100);
+      takeoverState.state = "USER_CONTROL";
+      takeoverState.halo_visible = false;
+      takeoverState.current_action = null;
+      takeoverState.override_count += 1;
+      takeoverState.last_reason = `USER_CONTROL: ${reason}`;
+      appendAudit("GUARD", "USER_CONTROL", false, reason);
+    } else if (mode === "reset") {
+      takeoverState.state = "IDLE";
+      takeoverState.halo_visible = false;
+      takeoverState.current_action = null;
+      takeoverState.countdown_end_ms = 0;
+      takeoverState.last_reason = "Reset to ready";
+    }
+    res.json(getTakeoverSnapshot());
+  },
+);
+
+app.post(
+  "/api/robot/dom",
+  express.json({ limit: "256kb" }),
+  (req: Request, res: Response) => {
+    const preset = String(req.body?.preset ?? "");
+    if (preset === "captcha") {
+      res.json(
+        extractDomFromHtml(
+          `<h1>Security Check</h1><p>Please verify you are human</p><button>I'm not a robot (reCAPTCHA)</button><button>Continue</button>`,
+          "Security Check - Google Chrome",
+          "https://example.com/challenge",
+        ),
+      );
+      return;
+    }
+    const rawHtml =
+      typeof req.body?.html === "string" && req.body.html.trim().length > 0
+        ? req.body.html.slice(0, 120000)
+        : `<h1>Workspace Dashboard</h1><a href="/docs">Documentation</a><a href="/settings">Settings</a><input placeholder="Search files..." /><button>New Report</button><button>Export CSV</button>`;
+    const title =
+      typeof req.body?.title === "string"
+        ? req.body.title.slice(0, 160)
+        : "Workspace Dashboard - Google Chrome";
+    const url =
+      typeof req.body?.url === "string"
+        ? req.body.url.slice(0, 260)
+        : "https://localhost:3000/";
+    res.json(extractDomFromHtml(rawHtml, title, url));
+  },
+);
+
+app.get("/api/robot/skills", (_req: Request, res: Response) => {
+  res.json({ skills: readJsonArray<RobotSkill>(SKILLS_FILE) });
+});
+
+app.get("/api/robot/skills/candidates", (_req: Request, res: Response) => {
+  res.json({ candidates: compileSkillCandidatesFromAudit(2) });
+});
+
+app.post(
+  "/api/robot/skills",
+  express.json({ limit: "256kb" }),
+  (req: Request, res: Response) => {
+    const name = String(req.body?.name ?? "").trim();
+    const slug = slugifyName(name);
+    if (!slug) {
+      res.status(400).json({ error: "Skill name must contain letters or numbers." });
+      return;
+    }
+    const actionsRaw = Array.isArray(req.body?.actions) ? req.body.actions : [];
+    const actions = actionsRaw
+      .filter(
+        (a): a is Record<string, unknown> =>
+          !!a && typeof a === "object" && ALLOWED_SKILL_KINDS.has(String((a as Record<string, unknown>).kind ?? "")),
+      )
+      .slice(0, 25);
+    if (actions.length === 0) {
+      res.status(400).json({ error: "Skill requires at least one L0-L3 action." });
+      return;
+    }
+    const triggers = Array.isArray(req.body?.trigger_phrases)
+      ? req.body.trigger_phrases
+          .map((t: unknown) => String(t).trim().toLowerCase())
+          .filter(Boolean)
+          .slice(0, 8)
+      : [name.toLowerCase()];
+
+    const skill: RobotSkill = {
+      slug,
+      name,
+      description:
+        String(req.body?.description ?? "").trim() ||
+        `Runs saved ${actions.length}-step PC workflow '${name}'.`,
+      trigger_phrases: triggers.length > 0 ? triggers : [name.toLowerCase()],
+      actions,
+      created_at_utc: new Date().toISOString(),
+      run_count: 0,
+    };
+
+    const skills = readJsonArray<RobotSkill>(SKILLS_FILE);
+    const existingIdx = skills.findIndex((s) => s.slug === slug);
+    if (existingIdx >= 0) {
+      skill.run_count = skills[existingIdx]!.run_count;
+      skills[existingIdx] = skill;
+    } else {
+      skills.push(skill);
+    }
+    writeJsonAtomic(SKILLS_FILE, skills);
+    res.status(201).json({ status: "ok", skill });
+  },
+);
+
+app.post(
+  "/api/robot/skills/run",
+  express.json({ limit: "64kb" }),
+  (req: Request, res: Response) => {
+    const query = String(req.body?.slug ?? req.body?.name ?? "").trim();
+    const targetSlug = slugifyName(query);
+    const skills = readJsonArray<RobotSkill>(SKILLS_FILE);
+    const skill = skills.find(
+      (s) =>
+        s.slug === targetSlug ||
+        s.name.toLowerCase() === query.toLowerCase() ||
+        s.trigger_phrases.includes(query.toLowerCase()),
+    );
+    if (!skill) {
+      res.status(404).json({ error: `Skill not found: ${query}` });
+      return;
+    }
+    if (takeoverState.state === "USER_CONTROL") {
+      res.status(423).json({ status: "USER_CONTROL", user_override: true });
+      return;
+    }
+    skill.run_count += 1;
+    writeJsonAtomic(SKILLS_FILE, skills);
+    for (const act of skill.actions) {
+      const kind = String(act.kind ?? "");
+      const lvl =
+        kind === "cli_command"
+          ? "L0"
+          : kind === "uia_click"
+            ? "L1"
+            : kind === "shortcut"
+              ? "L2"
+              : "L3";
+      const tgt =
+        kind === "cli_command"
+          ? String(act.command ?? "")
+          : kind === "uia_click"
+            ? `${act.window_title ?? "*"}::${act.element_name ?? ""}`
+            : kind === "shortcut"
+              ? (Array.isArray(act.keys) ? act.keys.join("+") : "")
+              : `paste(${String(act.text ?? "").slice(0, 32)})`;
+      appendAudit(lvl, tgt, true, `Skill '${skill.name}'`);
+    }
+    res.json({
+      status: "ok",
+      skill,
+      steps_executed: skill.actions.length,
+    });
+  },
+);
+
+app.post(
+  "/api/robot/skills/delete",
+  express.json({ limit: "32kb" }),
+  (req: Request, res: Response) => {
+    const targetSlug = slugifyName(String(req.body?.slug ?? req.body?.name ?? ""));
+    const skills = readJsonArray<RobotSkill>(SKILLS_FILE);
+    const kept = skills.filter((s) => s.slug !== targetSlug);
+    writeJsonAtomic(SKILLS_FILE, kept);
+    res.json({ status: "ok", deleted: kept.length !== skills.length });
+  },
+);
+
+app.post(
+  "/api/robot/router",
+  express.json({ limit: "32kb" }),
+  (req: Request, res: Response) => {
+    const t0 = performance.now();
+    const raw = String(req.body?.text ?? "").trim();
+    const cleaned = raw.replace(/[.!?,]+$/g, "");
+    const lower = cleaned.toLowerCase();
+    const stripped = lower.replace(
+      /^(?:run|start|execute|activate|trigger|launch|do(?:\s+my)?)\s+/,
+      "",
+    );
+
+    // 1. Saved voice skill match
+    const skills = readJsonArray<RobotSkill>(SKILLS_FILE);
+    const skillHit = skills.find(
+      (s) =>
+        s.name.toLowerCase() === lower ||
+        s.name.toLowerCase() === stripped ||
+        s.slug.replace(/_/g, " ") === stripped ||
+        s.trigger_phrases.includes(lower) ||
+        s.trigger_phrases.includes(stripped),
+    );
+    if (skillHit) {
+      res.json({
+        matched: true,
+        route: "instant_skill",
+        latencyMs: Number((performance.now() - t0).toFixed(2)),
+        reply: `Running skill '${skillHit.name}' (${skillHit.actions.length} steps).`,
+        skill: skillHit,
+      });
+      return;
+    }
+
+    // 2. Shortcuts (unless multi-step)
+    const complex = /\b(?:and\s+then|then|after\s+that|also|search\s+for|write|email|summarize)\b/i.test(cleaned);
+    if (!complex) {
+      for (const rule of INSTANT_SHORTCUTS) {
+        if (rule.re.test(cleaned)) {
+          res.json({
+            matched: true,
+            route: "instant_shortcut",
+            latencyMs: Number((performance.now() - t0).toFixed(2)),
+            keys: rule.keys,
+            reply: rule.reply,
+          });
+          return;
+        }
+      }
+
+      const appMatch =
+        cleaned.match(/^(?:open|launch|start|kholo)\s+(?:the\s+)?([a-zA-Z0-9 ]{2,20})$/i) ??
+        cleaned.match(/^([a-zA-Z0-9 ]{2,20})\s+(?:kholo|khol)$/i);
+      const appKey = appMatch?.[1]?.trim().toLowerCase() ?? "";
+      if (appKey && INSTANT_APPS[appKey]) {
+        const hit = INSTANT_APPS[appKey]!;
+        res.json({
+          matched: true,
+          route: "instant_app",
+          latencyMs: Number((performance.now() - t0).toFixed(2)),
+          command: hit.command,
+          reply: hit.reply,
+        });
+        return;
+      }
+    }
+
+    res.json({
+      matched: false,
+      route: "groq",
+      latencyMs: Number((performance.now() - t0).toFixed(2)),
+      reply: `Complex command routed to ${GROQ_CHAT_MODELS[0]}.`,
+    });
+  },
+);
+
+app.get("/api/robot/memory", (req: Request, res: Response) => {
+  const q = String(req.query.q ?? "").trim().toLowerCase();
+  const items = readJsonArray<RobotMemory>(MEMORY_FILE);
+  const filtered = q
+    ? items.filter(
+        (m) =>
+          m.content.toLowerCase().includes(q) ||
+          m.tags.toLowerCase().includes(q),
+      )
+    : items;
+  res.json({ memories: filtered });
+});
+
+app.post(
+  "/api/robot/memory",
+  express.json({ limit: "64kb" }),
+  (req: Request, res: Response) => {
+    const content = String(req.body?.content ?? "").trim().slice(0, 600);
+    if (!content) {
+      res.status(400).json({ error: "Memory content cannot be empty." });
+      return;
+    }
+    const items = readJsonArray<RobotMemory>(MEMORY_FILE);
+    const entry: RobotMemory = {
+      id: `mem_${Date.now().toString(36)}`,
+      kind: String(req.body?.kind ?? "fact").slice(0, 24),
+      content,
+      tags: String(req.body?.tags ?? "").slice(0, 80),
+      updated_at_utc: new Date().toISOString(),
+    };
+    const dedup = items.filter(
+      (m) => m.content.toLowerCase() !== content.toLowerCase(),
+    );
+    dedup.unshift(entry);
+    writeJsonAtomic(MEMORY_FILE, dedup.slice(0, 200));
+    res.status(201).json({ status: "ok", memory: entry });
+  },
+);
+
+app.post(
+  "/api/robot/memory/delete",
+  express.json({ limit: "16kb" }),
+  (req: Request, res: Response) => {
+    const id = String(req.body?.id ?? "");
+    const items = readJsonArray<RobotMemory>(MEMORY_FILE);
+    const kept = items.filter((m) => m.id !== id);
+    writeJsonAtomic(MEMORY_FILE, kept);
+    res.json({ status: "ok", deleted: kept.length !== items.length });
+  },
+);
+
+app.get("/api/robot/watchers", (_req: Request, res: Response) => {
+  res.json({ watchers: readJsonArray<RobotWatcher>(WATCHERS_FILE) });
+});
+
+app.post(
+  "/api/robot/watchers",
+  express.json({ limit: "32kb" }),
+  (req: Request, res: Response) => {
+    const allowed = new Set(["file_change", "build_log", "downloads_dir"]);
+    const kind = String(req.body?.kind ?? "build_log");
+    const target = String(req.body?.target ?? "").trim().slice(0, 260);
+    if (!allowed.has(kind) || !target) {
+      res.status(400).json({ error: "Valid watcher kind and target path are required." });
+      return;
+    }
+    const items = readJsonArray<RobotWatcher>(WATCHERS_FILE);
+    const watcher: RobotWatcher = {
+      id: `w_${Date.now().toString(36)}`,
+      kind,
+      target,
+      pattern: String(req.body?.pattern ?? "build succeeded|failed|error").slice(0, 120),
+      message:
+        String(req.body?.message ?? "").trim().slice(0, 160) ||
+        `Alert when ${path.basename(target)} updates`,
+      enabled: true,
+      triggered_count: 0,
+      created_at_utc: new Date().toISOString(),
+    };
+    items.unshift(watcher);
+    writeJsonAtomic(WATCHERS_FILE, items.slice(0, 50));
+    res.status(201).json({ status: "ok", watcher });
+  },
+);
+
+app.post(
+  "/api/robot/watchers/delete",
+  express.json({ limit: "16kb" }),
+  (req: Request, res: Response) => {
+    const id = String(req.body?.id ?? "");
+    const items = readJsonArray<RobotWatcher>(WATCHERS_FILE);
+    const kept = items.filter((w) => w.id !== id);
+    writeJsonAtomic(WATCHERS_FILE, kept);
+    res.json({ status: "ok", deleted: kept.length !== items.length });
+  },
+);
+
 async function startServer() {
   const desktopRoot = path.resolve(__dirname, "desktop-app");
   const distDir = path.resolve(desktopRoot, "dist");

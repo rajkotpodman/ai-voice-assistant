@@ -10,13 +10,15 @@ from ai_brain.config import GROQ_MODELS, BrainConfig
 from ai_brain.tool_bridge import TOOL_DECLARATIONS, PCActionBridge
 
 SYSTEM_INSTRUCTION = (
-    "You are an ultra-fast Windows 10/11 AI Voice Assistant & PC Robot. "
+    "You are an ultra-fast Windows 10/11 AI Voice Assistant & PC Robot (v0.2.0). "
     "Understand and reply concisely (1-3 natural spoken sentences) in English, Hindi, or Gujarati "
     "depending on what the user speaks. "
-    "You receive active window UIA snapshots (window title, buttons, input fields). "
-    "Prefer L0-L3 semantic tools (run_cli_command, uia_click, press_shortcut, unicode_paste) over raw_click. "
-    "Call read_uia_snapshot when you need to inspect the active window before clicking. "
-    "After a tool returns its result, clearly tell the user what happened. "
+    "You receive active window UIA snapshots and relevant local memory. "
+    "When Chrome, Edge, Firefox, or Brave is active, prefer read_browser_dom (use_dom=True) over raw pixels. "
+    "Prefer L0-L3 semantic tools and saved voice skills (run_skill_*, run_saved_skill) over raw_click. "
+    "If any tool returns USER_CONTROL, STOP immediately and tell the user you handed control back. "
+    "If a browser DOM snapshot reports a CAPTCHA/OTP/login handoff, pause and politely ask the user to complete it. "
+    "Use remember_fact/recall_memory for persistent user preferences and add_watcher for proactive alerts. "
     "CRITICAL SAFETY: Before running any destructive L0 command, deleting files, or sending a message, "
     "ALWAYS ask the user verbally for confirmation first."
 )
@@ -158,6 +160,7 @@ class GroqBackupAgent:
         self,
         messages: list[Dict[str, Any]],
         allow_tools: bool = True,
+        extra_tools: Optional[list[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         if not self.config.groq_api_key:
             raise RuntimeError("GROQ_API_KEY is not configured.")
@@ -167,7 +170,8 @@ class GroqBackupAgent:
             "Authorization": f"Bearer {self.config.groq_api_key}",
             "Content-Type": "application/json",
         }
-        tools = [{"type": "function", "function": t} for t in TOOL_DECLARATIONS]
+        all_decls = list(TOOL_DECLARATIONS) + list(extra_tools or [])
+        tools = [{"type": "function", "function": t} for t in all_decls]
 
         last_exc: Optional[Exception] = None
         for model_name in self.config.groq_models or GROQ_MODELS:

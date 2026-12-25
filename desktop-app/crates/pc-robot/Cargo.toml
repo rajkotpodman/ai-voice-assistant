@@ -1,9 +1,9 @@
 [package]
 name = "pc_robot"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
-description = "Windows 10/11 x64 Live Screen Perception, UIA, 5-Level Action Ladder, Kill Switch, and Audit Logger"
+description = "Windows 10/11 x64 Live Screen Perception, Browser DOM Mode, Amber Takeover Halo, Voice Skills, Action Ladder, Kill Switch, and Audit Logger"
 
 [dependencies]
 anyhow = "1.0"
@@ -19,6 +19,7 @@ windows = { version = "0.61.3", features = [
   "Win32_Graphics_Gdi",
   "Win32_System_Com",
   "Win32_System_DataExchange",
+  "Win32_System_LibraryLoader",
   "Win32_System_Memory",
   "Win32_System_Ole",
   "Win32_UI_Accessibility",

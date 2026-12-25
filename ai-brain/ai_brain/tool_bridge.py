@@ -29,6 +29,65 @@ TOOL_DECLARATIONS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "read_browser_dom",
+        "description": "DOM Mode (use_dom=True): When Chrome, Edge, Firefox, or Brave is active, extract clean web page links, buttons, inputs, URL, and CAPTCHA/login handoff signals instead of raw pixel coordinates.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "max_elements": {"type": "integer", "default": 100},
+            },
+        },
+    },
+    {
+        "name": "run_saved_skill",
+        "description": "Execute a named reusable voice skill saved in logs/skills.json (multi-step L0-L3 workflow).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+            },
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "remember_fact",
+        "description": "Save a user preference, habit, or fact to persistent local SQLite memory.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "content": {"type": "string"},
+                "kind": {"type": "string", "default": "fact"},
+                "tags": {"type": "string", "default": ""},
+            },
+            "required": ["content"],
+        },
+    },
+    {
+        "name": "recall_memory",
+        "description": "Search persistent local SQLite FTS5 memory for saved facts, preferences, or habits.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "add_watcher",
+        "description": "Create a proactive background watcher (file_change, build_log, downloads_dir) that alerts the user verbally when triggered.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["file_change", "build_log", "downloads_dir"]},
+                "target": {"type": "string"},
+                "pattern": {"type": "string", "default": ""},
+                "message": {"type": "string", "default": ""},
+            },
+            "required": ["kind", "target"],
+        },
+    },
+    {
         "name": "run_cli_command",
         "description": "L0: Run an OS/CLI command on Windows (destructive/delete commands require verbal confirmation).",
         "parameters": {
@@ -175,13 +234,67 @@ class PCActionBridge:
                 lines.append(f"- [{role or 'Element'}] {name}")
         return "\n".join(lines)
 
+    def read_browser_dom(self, max_elements: int = 100, timeout: float = 3.5) -> Dict[str, Any]:
+        """Call GET /dom on the PC Robot bridge to extract clean web links, buttons, inputs & handoff status."""
+        try:
+            with httpx.Client(timeout=timeout) as client:
+                resp = client.get(
+                    f"{self.bridge_url}/dom",
+                    params={"max_elements": max(1, min(int(max_elements), 250))},
+                )
+                resp.raise_for_status()
+                return {"status": "ok", "dom": resp.json()}
+        except Exception as exc:
+            return {"status": "error", "error": str(exc)}
+
+    def get_takeover_status(self, timeout: float = 1.5) -> Dict[str, Any]:
+        try:
+            with httpx.Client(timeout=timeout) as client:
+                resp = client.get(f"{self.bridge_url}/takeover")
+                resp.raise_for_status()
+                return {"status": "ok", **resp.json()}
+        except Exception as exc:
+            return {"status": "error", "error": str(exc)}
+
+    def reset_takeover(self, timeout: float = 1.5) -> Dict[str, Any]:
+        try:
+            with httpx.Client(timeout=timeout) as client:
+                resp = client.post(f"{self.bridge_url}/takeover", json={"mode": "reset"})
+                resp.raise_for_status()
+                return {"status": "ok", **resp.json()}
+        except Exception as exc:
+            return {"status": "error", "error": str(exc)}
+
+    def execute_action_request(self, action_payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Dispatch a raw L0-L3 ActionRequest dictionary (used by saved voice skills)."""
+        try:
+            with httpx.Client(timeout=15.0) as client:
+                resp = client.post(f"{self.bridge_url}/action", json=action_payload)
+                if resp.status_code == 423:
+                    return {"status": "USER_CONTROL", "user_override": True, "error": "USER_CONTROL"}
+                resp.raise_for_status()
+                return {"status": "ok", "result": resp.json()}
+        except httpx.HTTPStatusError as exc:
+            detail = exc.response.text[:300] if exc.response is not None else str(exc)
+            return {
+                "status": "USER_CONTROL" if exc.response is not None and exc.response.status_code == 423 else "error",
+                "error": detail,
+            }
+        except Exception as exc:
+            return {"status": "error", "error": str(exc)}
+
     def execute_tool(
         self,
         tool_name: str,
         args: Dict[str, Any],
         confirmed: bool = False,
     ) -> Dict[str, Any]:
-        """Execute a tool call on the Rust PC Robot bridge, enforcing verbal confirmation first."""
+        """Execute a tool call on the Rust PC Robot bridge, enforcing verbal confirmation & USER_CONTROL."""
+        if tool_name == "read_browser_dom":
+            res = self.read_browser_dom(int(args.get("max_elements", 100)))
+            self._audit("read_browser_dom", "active_browser", res.get("status") == "ok", "DOM Mode extraction")
+            return res
+
         prompt = requires_verbal_confirmation(tool_name, args)
         if prompt and not confirmed:
             self._audit("GUARD", tool_name, False, f"Awaiting verbal confirmation: {prompt}")
@@ -202,6 +315,15 @@ class PCActionBridge:
                 else:
                     payload = self._to_rust_payload(tool_name, args, confirmed=confirmed)
                     resp = client.post(f"{self.bridge_url}/action", json=payload)
+
+                if resp.status_code == 423:
+                    self._audit(tool_name, str(args)[:120], False, "USER_CONTROL override")
+                    return {
+                        "status": "USER_CONTROL",
+                        "user_override": True,
+                        "error": "USER_CONTROL: paused because you moved the mouse or pressed a key.",
+                    }
+
                 resp.raise_for_status()
                 data = resp.json()
             self._audit(tool_name, str(args)[:120], True, "Dispatched to Rust pc_robot")
@@ -209,7 +331,8 @@ class PCActionBridge:
         except httpx.HTTPStatusError as exc:
             detail = exc.response.text[:300] if exc.response is not None else str(exc)
             self._audit(tool_name, str(args)[:120], False, detail)
-            return {"status": "error", "error": detail, "http_status": exc.response.status_code if exc.response is not None else None}
+            status = "USER_CONTROL" if exc.response is not None and exc.response.status_code == 423 else "error"
+            return {"status": status, "error": detail, "http_status": exc.response.status_code if exc.response is not None else None}
         except Exception as exc:
             self._audit(tool_name, str(args)[:120], False, str(exc))
             return {"status": "error", "error": str(exc)}

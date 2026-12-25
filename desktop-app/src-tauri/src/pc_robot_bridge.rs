@@ -9,8 +9,8 @@
 //!                     command blocklist, and `logs/actions.jsonl` audit logging.
 
 use pc_robot::{
-    capture_uia_snapshot, execute_action, global_kill_switch, ActionError, ActionRequest,
-    AuditLogger,
+    capture_browser_dom, capture_uia_snapshot, execute_action, global_kill_switch, global_takeover,
+    ActionError, ActionRequest, AuditLogger, SkillsStore,
 };
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -123,22 +123,195 @@ fn handle_connection(mut stream: TcpStream) -> std::io::Result<()> {
         ("GET", "/health") => {
             let halted = global_kill_switch().is_halted();
             let watching = pc_robot_commands::pc_robot_get_screen_watching();
+            let takeover = global_takeover().status();
+            let skills_count = SkillsStore::default_workspace_store().list().len();
             write_json_response(
                 &mut stream,
                 200,
                 "OK",
                 &json!({
                     "status": "ok",
+                    "version": "0.2.0",
                     "service": "pc-robot-bridge",
                     "host": "127.0.0.1",
                     "port": 9420,
                     "kill_switch_halted": halted,
                     "kill_switch_hotkey": "Ctrl+Shift+X",
                     "screen_watching": watching,
-                    "audit_log_path": "logs/actions.jsonl"
+                    "takeover": takeover,
+                    "skills_count": skills_count,
+                    "audit_log_path": "logs/actions.jsonl",
+                    "skills_path": "logs/skills.json"
                 }),
                 origin.as_deref(),
             )
+        }
+        ("GET", "/takeover") => write_json_response(
+            &mut stream,
+            200,
+            "OK",
+            &serde_json::to_value(global_takeover().status()).unwrap_or_else(|_| json!({})),
+            origin.as_deref(),
+        ),
+        ("POST", "/takeover") => {
+            let val: serde_json::Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let mode = val.get("mode").and_then(|v| v.as_str()).unwrap_or("status");
+            let status = match mode {
+                "countdown" => {
+                    let label = val.get("action").and_then(|v| v.as_str()).unwrap_or("AI action");
+                    let secs = val.get("countdown_secs").and_then(|v| v.as_u64()).unwrap_or(3).clamp(1, 10);
+                    global_takeover().start_countdown(label, secs)
+                }
+                "override" => {
+                    let reason = val.get("reason").and_then(|v| v.as_str()).unwrap_or("Physical user input");
+                    global_takeover().trigger_user_override(reason)
+                }
+                "reset" => global_takeover().reset(),
+                _ => global_takeover().status(),
+            };
+            write_json_response(
+                &mut stream,
+                200,
+                "OK",
+                &serde_json::to_value(status).unwrap_or_else(|_| json!({})),
+                origin.as_deref(),
+            )
+        }
+        ("GET", "/dom") => {
+            let max_elements = parse_max_elements_query(query)
+                .unwrap_or(100)
+                .clamp(1, 250);
+            respond_dom(&mut stream, max_elements, origin.as_deref())
+        }
+        ("POST", "/dom") => {
+            let max_elements = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("max_elements").and_then(|n| n.as_u64()))
+                .map(|n| n as usize)
+                .unwrap_or(100)
+                .clamp(1, 250);
+            respond_dom(&mut stream, max_elements, origin.as_deref())
+        }
+        ("GET", "/skills") => {
+            let skills = SkillsStore::default_workspace_store().list();
+            write_json_response(
+                &mut stream,
+                200,
+                "OK",
+                &json!({ "skills": skills }),
+                origin.as_deref(),
+            )
+        }
+        ("GET", "/skills/candidates") => {
+            let entries = AuditLogger::default_workspace_logger()
+                .read_entries(200)
+                .unwrap_or_default();
+            let candidates = SkillsStore::compile_candidates(&entries, 2);
+            write_json_response(
+                &mut stream,
+                200,
+                "OK",
+                &json!({ "candidates": candidates }),
+                origin.as_deref(),
+            )
+        }
+        ("POST", "/skills") => {
+            let val: serde_json::Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(err) => {
+                    return write_json_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({ "status": "error", "error": format!("Invalid skill JSON: {err}") }),
+                        origin.as_deref(),
+                    );
+                }
+            };
+            let name = val.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let desc = val.get("description").and_then(|v| v.as_str()).unwrap_or("");
+            let triggers: Vec<String> = val
+                .get("trigger_phrases")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let actions: Vec<ActionRequest> = match val.get("actions") {
+                Some(a) => match serde_json::from_value(a.clone()) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        return write_json_response(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &json!({ "status": "error", "error": format!("Invalid actions array: {err}") }),
+                            origin.as_deref(),
+                        );
+                    }
+                },
+                None => Vec::new(),
+            };
+            match SkillsStore::default_workspace_store().save_skill(name, desc, triggers, actions) {
+                Ok(skill) => write_json_response(
+                    &mut stream,
+                    201,
+                    "Created",
+                    &json!({ "status": "ok", "skill": skill }),
+                    origin.as_deref(),
+                ),
+                Err(err) => write_json_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "status": "error", "error": err }),
+                    origin.as_deref(),
+                ),
+            }
+        }
+        ("POST", "/skills/run") => {
+            let val: serde_json::Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let target = val.get("slug").or_else(|| val.get("name")).and_then(|v| v.as_str()).unwrap_or("");
+            match pc_robot_commands::pc_robot_run_skill(target.to_string()) {
+                Ok(results) => write_json_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    &json!({ "status": "ok", "steps_executed": results.len(), "results": results }),
+                    origin.as_deref(),
+                ),
+                Err(err) if err.contains("USER_CONTROL") => write_json_response(
+                    &mut stream,
+                    423,
+                    "Locked",
+                    &json!({ "status": "USER_CONTROL", "user_override": true, "error": err }),
+                    origin.as_deref(),
+                ),
+                Err(err) => write_json_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "status": "error", "error": err }),
+                    origin.as_deref(),
+                ),
+            }
+        }
+        ("POST", "/skills/delete") => {
+            let val: serde_json::Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let target = val.get("slug").or_else(|| val.get("name")).and_then(|v| v.as_str()).unwrap_or("");
+            match SkillsStore::default_workspace_store().delete_skill(target) {
+                Ok(deleted) => write_json_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    &json!({ "status": "ok", "deleted": deleted }),
+                    origin.as_deref(),
+                ),
+                Err(err) => write_json_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "status": "error", "error": err }),
+                    origin.as_deref(),
+                ),
+            }
         }
         ("GET", "/uia") => {
             let max_elements = parse_max_elements_query(query)
@@ -192,6 +365,18 @@ fn handle_connection(mut stream: TcpStream) -> std::io::Result<()> {
                     }),
                     origin.as_deref(),
                 ),
+                Err(ActionError::UserControlOverride) => write_json_response(
+                    &mut stream,
+                    423,
+                    "Locked",
+                    &json!({
+                        "status": "USER_CONTROL",
+                        "user_override": true,
+                        "success": false,
+                        "error": "USER_CONTROL: paused because physical mouse or keyboard input was detected."
+                    }),
+                    origin.as_deref(),
+                ),
                 Err(err @ ActionError::DestructiveCommandBlocked(_)) => write_json_response(
                     &mut stream,
                     403,
@@ -225,6 +410,32 @@ fn handle_connection(mut stream: TcpStream) -> std::io::Result<()> {
                 "error": format!("Route not found: {method} {path}")
             }),
             origin.as_deref(),
+        ),
+    }
+}
+
+fn respond_dom(
+    stream: &mut TcpStream,
+    max_elements: usize,
+    origin: Option<&str>,
+) -> std::io::Result<()> {
+    match capture_browser_dom(max_elements) {
+        Ok(snapshot) => write_json_response(
+            stream,
+            200,
+            "OK",
+            &serde_json::to_value(snapshot).unwrap_or_else(|_| json!({ "elements": [] })),
+            origin,
+        ),
+        Err(err) => write_json_response(
+            stream,
+            500,
+            "Internal Server Error",
+            &json!({
+                "status": "error",
+                "error": err.to_string()
+            }),
+            origin,
         ),
     }
 }

@@ -2,9 +2,10 @@
 
 use once_cell::sync::Lazy;
 use pc_robot::{
-    capture_uia_snapshot, execute_action, global_kill_switch, ActionRequest, ActionResult,
-    AuditEntry, AuditLogger, CapturedFrame, ScreenPerceptionConfig, ScreenPerceptionEngine,
-    UiaSnapshot,
+    capture_browser_dom, capture_uia_snapshot, execute_action, global_kill_switch, global_takeover,
+    ActionRequest, ActionResult, AuditEntry, AuditLogger, BrowserDomSnapshot, CapturedFrame,
+    ScreenPerceptionConfig, ScreenPerceptionEngine, SkillCandidate, SkillsStore, TakeoverStatus,
+    UiaSnapshot, VoiceSkill,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -50,6 +51,10 @@ pub fn start_kill_switch_hotkey() {
 
 pub fn start_http_bridge() {
     crate::pc_robot_bridge::start_http_bridge();
+}
+
+pub fn start_takeover_monitor() {
+    global_takeover().start_override_monitor();
 }
 
 #[tauri::command]
@@ -203,4 +208,76 @@ pub fn pc_robot_trigger_kill_switch() {
 #[tauri::command]
 pub fn pc_robot_reset_kill_switch() {
     global_kill_switch().reset();
+}
+
+#[tauri::command]
+pub fn pc_robot_takeover_status() -> TakeoverStatus {
+    global_takeover().status()
+}
+
+#[tauri::command]
+pub fn pc_robot_start_takeover(action_label: String, countdown_secs: Option<u64>) -> TakeoverStatus {
+    global_takeover().start_countdown(&action_label, countdown_secs.unwrap_or(3))
+}
+
+#[tauri::command]
+pub fn pc_robot_user_override(reason: Option<String>) -> TakeoverStatus {
+    global_takeover().trigger_user_override(reason.as_deref().unwrap_or("User reclaimed control"))
+}
+
+#[tauri::command]
+pub fn pc_robot_reset_takeover() -> TakeoverStatus {
+    global_takeover().reset()
+}
+
+#[tauri::command]
+pub fn pc_robot_browser_dom(max_elements: Option<usize>) -> Result<BrowserDomSnapshot, String> {
+    capture_browser_dom(max_elements.unwrap_or(100)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn pc_robot_list_skills() -> Vec<VoiceSkill> {
+    SkillsStore::default_workspace_store().list()
+}
+
+#[tauri::command]
+pub fn pc_robot_save_skill(
+    name: String,
+    description: Option<String>,
+    trigger_phrases: Option<Vec<String>>,
+    actions: Vec<ActionRequest>,
+) -> Result<VoiceSkill, String> {
+    SkillsStore::default_workspace_store().save_skill(
+        &name,
+        description.as_deref().unwrap_or(""),
+        trigger_phrases.unwrap_or_default(),
+        actions,
+    )
+}
+
+#[tauri::command]
+pub fn pc_robot_delete_skill(slug_or_name: String) -> Result<bool, String> {
+    SkillsStore::default_workspace_store().delete_skill(&slug_or_name)
+}
+
+#[tauri::command]
+pub fn pc_robot_skill_candidates() -> Result<Vec<SkillCandidate>, String> {
+    let entries = AuditLogger::default_workspace_logger()
+        .read_entries(200)
+        .map_err(|e| e.to_string())?;
+    Ok(SkillsStore::compile_candidates(&entries, 2))
+}
+
+#[tauri::command]
+pub fn pc_robot_run_skill(slug_or_name: String) -> Result<Vec<ActionResult>, String> {
+    let store = SkillsStore::default_workspace_store();
+    let target = SkillsStore::slugify(&slug_or_name);
+    let skill = store
+        .list()
+        .into_iter()
+        .find(|s| s.slug == target || s.name.eq_ignore_ascii_case(slug_or_name.trim()))
+        .ok_or_else(|| format!("Skill not found: {slug_or_name}"))?;
+    let results = pc_robot_replay_workflow(skill.actions)?;
+    store.increment_run_count(&skill.slug);
+    Ok(results)
 }
