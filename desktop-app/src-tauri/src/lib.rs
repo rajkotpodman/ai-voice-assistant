@@ -28,6 +28,7 @@ mod overlay;
 mod overlay_follow;
 mod overlay_lifecycle;
 mod paste_tx;
+pub mod pc_robot_bridge;
 pub mod pc_robot_commands;
 pub mod portable;
 mod reminders;
@@ -1473,6 +1474,7 @@ pub fn run(cli_args: CliArgs) {
 
             specta_builder.mount_events(app);
             pc_robot_commands::start_kill_switch_hotkey();
+            pc_robot_commands::start_http_bridge();
 
             // Undo a caret browsing mode switched on by a stray F7 before any
             // webview claims the profile (see webview_prefs.rs). The profile

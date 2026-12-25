@@ -137,6 +137,44 @@ class PCActionBridge:
         with log_file.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
+    def check_bridge_health(self, timeout: float = 2.0) -> Dict[str, Any]:
+        """Probe GET /health on the localhost PC Robot HTTP bridge without crashing if offline."""
+        try:
+            with httpx.Client(timeout=timeout) as client:
+                resp = client.get(f"{self.bridge_url}/health")
+                resp.raise_for_status()
+                data = resp.json()
+            return {"ok": True, **data}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "bridge_url": self.bridge_url}
+
+    def read_uia_summary(self, max_elements: int = 80, timeout: float = 2.5) -> str:
+        """Fetch active window UIA snapshot as compact prompt context (returns '' if bridge offline)."""
+        try:
+            with httpx.Client(timeout=timeout) as client:
+                resp = client.get(
+                    f"{self.bridge_url}/uia",
+                    params={"max_elements": max(1, min(int(max_elements), 300))},
+                )
+                resp.raise_for_status()
+                snap = resp.json()
+        except Exception:
+            return ""
+
+        title = str(snap.get("window_title") or "").strip()
+        elements = snap.get("elements") or []
+        lines: List[str] = []
+        if title:
+            lines.append(f"Window: {title}")
+        for el in elements[:40]:
+            if not isinstance(el, dict):
+                continue
+            name = str(el.get("name") or "").strip()
+            role = str(el.get("control_type") or "").strip()
+            if name:
+                lines.append(f"- [{role or 'Element'}] {name}")
+        return "\n".join(lines)
+
     def execute_tool(
         self,
         tool_name: str,
@@ -153,19 +191,25 @@ class PCActionBridge:
                 "prompt": prompt,
             }
 
-        payload = self._to_rust_payload(tool_name, args, confirmed=confirmed)
-        endpoint = (
-            f"{self.bridge_url}/uia"
-            if tool_name == "read_uia_snapshot"
-            else f"{self.bridge_url}/action"
-        )
         try:
             with httpx.Client(timeout=15.0) as client:
-                resp = client.post(endpoint, json=payload)
+                if tool_name == "read_uia_snapshot":
+                    max_el = max(1, min(int(args.get("max_elements", 80)), 300))
+                    resp = client.get(
+                        f"{self.bridge_url}/uia",
+                        params={"max_elements": max_el},
+                    )
+                else:
+                    payload = self._to_rust_payload(tool_name, args, confirmed=confirmed)
+                    resp = client.post(f"{self.bridge_url}/action", json=payload)
                 resp.raise_for_status()
                 data = resp.json()
             self._audit(tool_name, str(args)[:120], True, "Dispatched to Rust pc_robot")
             return {"status": "ok", "result": data}
+        except httpx.HTTPStatusError as exc:
+            detail = exc.response.text[:300] if exc.response is not None else str(exc)
+            self._audit(tool_name, str(args)[:120], False, detail)
+            return {"status": "error", "error": detail, "http_status": exc.response.status_code if exc.response is not None else None}
         except Exception as exc:
             self._audit(tool_name, str(args)[:120], False, str(exc))
             return {"status": "error", "error": str(exc)}

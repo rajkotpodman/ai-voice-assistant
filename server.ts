@@ -29,8 +29,8 @@ const DEFAULT_KOKORO_BASE_URL = "http://localhost:8880";
 const DEFAULT_PC_ROBOT_BRIDGE_URL = "http://127.0.0.1:9420";
 
 const GROQ_CHAT_MODELS = [
-  "llama-3.3-70b-versatile",
   "openai/gpt-oss-120b",
+  "llama-3.3-70b-versatile",
 ] as const;
 
 const VOICE_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -152,7 +152,7 @@ app.get("/api/tts/status", async (_req: Request, res: Response) => {
   }
 });
 
-// Assistant chat proxy -> Groq (llama-3.3-70b-versatile with openai/gpt-oss-120b fallback)
+// Assistant chat proxy -> Groq (openai/gpt-oss-120b with llama-3.3-70b-versatile fallback)
 app.post(
   "/api/assistant/chat",
   express.json({ limit: "1mb" }),

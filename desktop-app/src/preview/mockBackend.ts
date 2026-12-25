@@ -15,7 +15,7 @@
  *            &readme=1 (the README screenshots: everyday dictations, a
  *                       generic meeting, Kokoro already downloaded)
  *            &memory=on (assistant memory switched on)
- *            &voice=<engine id> (the voice engine in use; default elevenlabs)
+ *            &voice=<engine id> (the voice engine in use; default kokoro)
  *            &update=1 (a newer version is available)   &feedback=1 (dialog open)
  *            &new=1 or &installed=0 (nothing installed or configured)
  *            &installed=1 (existing setup when previewing onboarding)
@@ -44,8 +44,7 @@ const readme = params.get("readme") === "1" && !fresh;
 // model on disk, so Home and Models show the update prompt. Dictation runs on
 // this computer, since a cloud setup never loads the local model.
 const retiredSelected = params.get("retired") === "1" && !fresh && !readme;
-const voiceEngine =
-  params.get("voice") ?? (newInstall ? "kokoro" : "elevenlabs");
+const voiceEngine = params.get("voice") ?? "kokoro";
 const onEleven = voiceEngine === "elevenlabs";
 
 // `?readme=1`: Kokoro's weights "in the cache", which is how the voice page
@@ -773,12 +772,17 @@ const settings: Json = {
   theme: params.get("theme") ?? "light",
   stt_engine_mode:
     params.get("stt") === "device" || retiredSelected ? "local" : "cloud",
-  cloud_stt_provider_id: params.get("cloudProvider") ?? "elevenlabs",
+  cloud_stt_provider_id: params.get("cloudProvider") ?? "groq",
   cloud_stt_models: {
+    groq: "whisper-large-v3-turbo",
     elevenlabs: "scribe_v2_realtime",
     openrouter: "microsoft/mai-transcribe-2",
   },
-  cloud_stt_api_keys: { openrouter: "sk-preview", elevenlabs: "xi-preview" },
+  cloud_stt_api_keys: {
+    groq: "gsk-preview",
+    openrouter: "sk-preview",
+    elevenlabs: "xi-preview",
+  },
   cloud_stt_base_urls: {},
   cloud_stt_streaming: true,
   cloud_stt_send_custom_words: true,
@@ -799,8 +803,8 @@ const settings: Json = {
   post_process_skip_short: true,
   post_process_min_words: 15,
   post_process_provider_id:
-    params.get("cleanup") === "device" ? "builtin" : "bedrock_mantle",
-  post_process_last_cloud_provider_id: "bedrock_mantle",
+    params.get("cleanup") === "device" ? "builtin" : "groq",
+  post_process_last_cloud_provider_id: "groq",
   post_process_providers: [
     { id: "builtin", label: "On this computer", base_url: "" },
     { id: "openai", label: "OpenAI", base_url: "https://api.openai.com/v1" },
@@ -824,6 +828,7 @@ const settings: Json = {
     groq: "key",
   },
   post_process_models: {
+    groq: "openai/gpt-oss-120b",
     bedrock_mantle: "google.gemma-4-26b-a4b",
     builtin: "speakoflow-mini",
     openrouter: "google/gemma-3-27b-it",
@@ -995,6 +1000,18 @@ if (newInstall) {
 }
 
 const cloudProviders: Json[] = [
+  {
+    id: "groq",
+    label: "Groq",
+    base_url: "https://api.groq.com/openai/v1",
+    kind: "open_ai_compatible",
+    default_model: "whisper-large-v3-turbo",
+    models: ["whisper-large-v3-turbo", "whisper-large-v3"],
+    honors_keyterms: false,
+    supports_streaming: false,
+    supports_translation: true,
+    api_key_url: "https://console.groq.com/keys",
+  },
   {
     id: "elevenlabs",
     label: "ElevenLabs",

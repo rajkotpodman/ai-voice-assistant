@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 
 NetworkMode = Literal["ONLINE", "OFFLINE"]
 
-GROQ_MODELS: Tuple[str, ...] = ("llama-3.3-70b-versatile", "openai/gpt-oss-120b")
+GROQ_MODELS: Tuple[str, ...] = ("openai/gpt-oss-120b", "llama-3.3-70b-versatile")
 GEMINI_LIVE_MODEL = "gemini-2.0-flash-exp"
 OLLAMA_DEFAULT_BASE_URL = "http://localhost:11434"
 OLLAMA_DEFAULT_MODEL = "qwen2.5:3b"

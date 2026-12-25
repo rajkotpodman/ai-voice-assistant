@@ -11,9 +11,12 @@ from ai_brain.tool_bridge import TOOL_DECLARATIONS, PCActionBridge
 
 SYSTEM_INSTRUCTION = (
     "You are an ultra-fast Windows 10/11 AI Voice Assistant & PC Robot. "
-    "Understand and reply naturally in English, Hindi, or Gujarati depending on what the user speaks. "
-    "You receive live screen frames (960x540 JPEG) and UIA elements. "
+    "Understand and reply concisely (1-3 natural spoken sentences) in English, Hindi, or Gujarati "
+    "depending on what the user speaks. "
+    "You receive active window UIA snapshots (window title, buttons, input fields). "
     "Prefer L0-L3 semantic tools (run_cli_command, uia_click, press_shortcut, unicode_paste) over raw_click. "
+    "Call read_uia_snapshot when you need to inspect the active window before clicking. "
+    "After a tool returns its result, clearly tell the user what happened. "
     "CRITICAL SAFETY: Before running any destructive L0 command, deleting files, or sending a message, "
     "ALWAYS ask the user verbally for confirmation first."
 )
@@ -133,22 +136,13 @@ class GeminiLiveSession:
 
 
 class GroqBackupAgent:
-    """Fast reasoning & tool-calling backup via Groq (openai/gpt-oss-120b -> llama-3.3-70b-versatile)."""
+    """Fast reasoning, tool-calling & Whisper STT via Groq (openai/gpt-oss-120b -> llama-3.3-70b-versatile)."""
 
     def __init__(self, config: BrainConfig, bridge: PCActionBridge) -> None:
         self.config = config
         self.bridge = bridge
 
     def chat_with_tools(self, user_text: str, uia_summary: str = "") -> Dict[str, Any]:
-        if not self.config.groq_api_key:
-            raise RuntimeError("GROQ_API_KEY is not configured.")
-
-        url = "https://api.groq.com/openai/v1/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {self.config.groq_api_key}",
-            "Content-Type": "application/json",
-        }
-        tools = [{"type": "function", "function": t} for t in TOOL_DECLARATIONS]
         messages = [
             {"role": "system", "content": SYSTEM_INSTRUCTION},
             {
@@ -158,24 +152,39 @@ class GroqBackupAgent:
                 else user_text,
             },
         ]
+        return self.chat_messages_with_tools(messages)
+
+    def chat_messages_with_tools(
+        self,
+        messages: list[Dict[str, Any]],
+        allow_tools: bool = True,
+    ) -> Dict[str, Any]:
+        if not self.config.groq_api_key:
+            raise RuntimeError("GROQ_API_KEY is not configured.")
+
+        url = "https://api.groq.com/openai/v1/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.config.groq_api_key}",
+            "Content-Type": "application/json",
+        }
+        tools = [{"type": "function", "function": t} for t in TOOL_DECLARATIONS]
 
         last_exc: Optional[Exception] = None
         for model_name in self.config.groq_models or GROQ_MODELS:
             try:
+                body: Dict[str, Any] = {
+                    "model": model_name,
+                    "messages": messages,
+                    "temperature": 0.2,
+                }
+                if allow_tools:
+                    body["tools"] = tools
+                    body["tool_choice"] = "auto"
+
                 with httpx.Client(timeout=30.0) as client:
-                    resp = client.post(
-                        url,
-                        headers=headers,
-                        json={
-                            "model": model_name,
-                            "messages": messages,
-                            "tools": tools,
-                            "tool_choice": "auto",
-                            "temperature": 0.2,
-                        },
-                    )
-                    if resp.status_code == 404:
-                        last_exc = RuntimeError(f"Groq model {model_name} returned 404")
+                    resp = client.post(url, headers=headers, json=body)
+                    if resp.status_code in (400, 404):
+                        last_exc = RuntimeError(f"Groq model {model_name} returned {resp.status_code}: {resp.text[:240]}")
                         continue
                     resp.raise_for_status()
                     data = resp.json()
@@ -184,8 +193,31 @@ class GroqBackupAgent:
                     "model": model_name,
                     "content": choice.get("content") or "",
                     "tool_calls": choice.get("tool_calls") or [],
+                    "raw_message": choice,
                 }
             except Exception as exc:
                 last_exc = exc
         assert last_exc is not None
         raise last_exc
+
+    def transcribe_audio_bytes(
+        self,
+        audio_bytes: bytes,
+        filename: str = "utterance.wav",
+        mime_type: str = "audio/wav",
+        language: Optional[str] = None,
+    ) -> str:
+        """Transcribe recorded mic audio via Groq Whisper (whisper-large-v3-turbo)."""
+        if not self.config.groq_api_key:
+            raise RuntimeError("GROQ_API_KEY is not configured.")
+        url = "https://api.groq.com/openai/v1/audio/transcriptions"
+        headers = {"Authorization": f"Bearer {self.config.groq_api_key}"}
+        data: Dict[str, str] = {"model": self.config.whisper_model}
+        if language:
+            data["language"] = language
+        files = {"file": (filename, audio_bytes, mime_type)}
+        with httpx.Client(timeout=30.0) as client:
+            resp = client.post(url, headers=headers, data=data, files=files)
+            resp.raise_for_status()
+            payload = resp.json()
+        return str(payload.get("text") or "").strip()

@@ -48,6 +48,10 @@ pub fn start_kill_switch_hotkey() {
     global_kill_switch().start_global_hotkey_listener();
 }
 
+pub fn start_http_bridge() {
+    crate::pc_robot_bridge::start_http_bridge();
+}
+
 #[tauri::command]
 pub fn pc_robot_capture_screen_if_changed() -> Result<Option<CapturedFrame>, String> {
     if !SCREEN_WATCHING.load(Ordering::SeqCst) {
