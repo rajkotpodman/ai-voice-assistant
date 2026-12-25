@@ -1,0 +1,108 @@
+name: Release Windows (Tauri 2)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 Installer
+    runs-on: windows-latest
+    env:
+      # Optional repository secrets for signed updater/installer artifacts:
+      # TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      # TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Enable Windows long paths
+        shell: pwsh
+        run: |
+          New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" `
+            -Name "LongPathsEnabled" -Value 1 -PropertyType DWORD -Force
+          git config --system core.longpaths true
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Rust build cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./desktop-app/src-tauri"
+          key: speakoflow-windows-x64-tauri
+
+      - name: Verify avatar video assets are present for bundling
+        shell: pwsh
+        run: |
+          $required = @(
+            "female_idle.mp4",
+            "female_talking.mp4",
+            "male_idle.mp4",
+            "male_talking.mp4"
+          )
+          foreach ($file in $required) {
+            $dst = "desktop-app/public/avatars/$file"
+            $src = "public/avatars/$file"
+            if (-not (Test-Path $dst)) {
+              if (Test-Path $src) {
+                New-Item -ItemType Directory -Force -Path "desktop-app/public/avatars" | Out-Null
+                Copy-Item $src $dst -Force
+              } else {
+                throw "Missing required avatar video: $file"
+              }
+            }
+          }
+          Write-Host "All 4 avatar MP4 loops verified."
+
+      - name: Verify Python modules compile cleanly
+        run: python -m py_compile ai-brain/ai_brain/*.py android-bridge/*.py
+
+      - name: Install frontend dependencies
+        run: npm install
+
+      - name: Build Tauri 2 Windows installers (NSIS & MSI)
+        working-directory: desktop-app
+        shell: pwsh
+        run: |
+          # Note: Set TAURI_SIGNING_PRIVATE_KEY / TAURI_SIGNING_PRIVATE_KEY_PASSWORD in GitHub
+          # Secrets (and enable bundle.createUpdaterArtifacts in tauri.conf.json) if you want
+          # signed auto-updater artifacts. Unset secrets default safely to unsigned builds.
+          npx tauri build --target x86_64-pc-windows-msvc
+
+      - name: Upload Windows installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: speakoflow-windows-x64-installers
+          if-no-files-found: error
+          path: |
+            desktop-app/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            desktop-app/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            desktop-app/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            desktop-app/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
