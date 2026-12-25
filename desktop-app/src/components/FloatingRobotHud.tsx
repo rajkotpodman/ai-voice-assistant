@@ -100,7 +100,12 @@ export const FloatingRobotHud: React.FC = () => {
   const [androidConnected, setAndroidConnected] = useState(false);
   const [aiCallAutoAnswer, setAiCallAutoAnswer] = useState(false);
   const [bridgeWs, setBridgeWs] = useState<WebSocket | null>(null);
+  const [brainWs, setBrainWs] = useState<WebSocket | null>(null);
   const [takeover, setTakeover] = useState<TakeoverSnapshot>(IDLE_TAKEOVER);
+  const [wakeWordEnabled, setWakeWordEnabled] = useState(true);
+  const [wakeWordModel, setWakeWordModel] = useState("HEY_jIGNESH");
+  const [whisperMode, setWhisperMode] = useState<"auto" | "on" | "off">("auto");
+  const [whisperActive, setWhisperActive] = useState(false);
 
   // BYO-Key Settings (stored in OS keychain, never hardcoded)
   const [geminiKey, setGeminiKey] = useState("");
@@ -131,18 +136,27 @@ export const FloatingRobotHud: React.FC = () => {
 
   const loadSkillsAndMeta = useCallback(async () => {
     try {
-      const [skRes, candRes, memRes, wRes, tRes] = await Promise.all([
+      const [skRes, candRes, memRes, wRes, tRes, vpRes] = await Promise.all([
         fetch(robotUrl("/skills")).then((r) => r.json()).catch(() => ({ skills: [] })),
         fetch(robotUrl("/skills/candidates")).then((r) => r.json()).catch(() => ({ candidates: [] })),
         isRealTauri() ? Promise.resolve({ memories: [] }) : fetch("/api/robot/memory").then((r) => r.json()).catch(() => ({ memories: [] })),
         isRealTauri() ? Promise.resolve({ watchers: [] }) : fetch("/api/robot/watchers").then((r) => r.json()).catch(() => ({ watchers: [] })),
         fetch(robotUrl("/takeover")).then((r) => r.json()).catch(() => IDLE_TAKEOVER),
+        isRealTauri() ? Promise.resolve(null) : fetch("/api/voice/prefs").then((r) => (r.ok ? r.json() : null)).catch(() => null),
       ]);
       if (Array.isArray(skRes.skills)) setSkills(skRes.skills);
       if (Array.isArray(candRes.candidates)) setCandidates(candRes.candidates);
       if (Array.isArray(memRes.memories)) setMemories(memRes.memories);
       if (Array.isArray(wRes.watchers)) setWatchers(wRes.watchers);
       if (tRes && typeof tRes.state === "string") setTakeover(tRes as TakeoverSnapshot);
+      if (vpRes && typeof vpRes === "object") {
+        if (typeof vpRes.wakeWordEnabled === "boolean") setWakeWordEnabled(vpRes.wakeWordEnabled);
+        if (typeof vpRes.wakeWordModel === "string") setWakeWordModel(vpRes.wakeWordModel);
+        if (vpRes.whisperMode === "auto" || vpRes.whisperMode === "on" || vpRes.whisperMode === "off") {
+          setWhisperMode(vpRes.whisperMode);
+        }
+        if (typeof vpRes.whisperActive === "boolean") setWhisperActive(vpRes.whisperActive);
+      }
     } catch {
       // Safe fallback outside Express API
     }
@@ -180,8 +194,26 @@ export const FloatingRobotHud: React.FC = () => {
       ws.onmessage = (ev) => {
         try {
           const data = JSON.parse(ev.data);
-          if (data.type === "status_badge" && (data.badge === "ONLINE" || data.badge === "OFFLINE")) {
-            setNetworkMode(data.badge);
+          if (data.type === "status_badge") {
+            if (data.badge === "ONLINE" || data.badge === "OFFLINE") {
+              setNetworkMode(data.badge);
+            }
+            if (typeof data.wake_word_enabled === "boolean") {
+              setWakeWordEnabled(data.wake_word_enabled);
+            }
+            if (typeof data.wake_word_model === "string") {
+              setWakeWordModel(data.wake_word_model);
+            }
+            if (
+              data.whisper_mode === "auto" ||
+              data.whisper_mode === "on" ||
+              data.whisper_mode === "off"
+            ) {
+              setWhisperMode(data.whisper_mode);
+            }
+            if (typeof data.whisper_active === "boolean") {
+              setWhisperActive(data.whisper_active);
+            }
           } else if (data.type === "watcher_event" && data.message) {
             setWatcherAlert(String(data.message));
           } else if (data.type === "handoff_required" && data.message) {
@@ -192,6 +224,7 @@ export const FloatingRobotHud: React.FC = () => {
         }
       };
       ws.onerror = () => setNetworkMode("OFFLINE");
+      setBrainWs(ws);
     } catch {
       setNetworkMode("OFFLINE");
     }
@@ -291,6 +324,49 @@ export const FloatingRobotHud: React.FC = () => {
     setAiCallAutoAnswer(next);
     if (bridgeWs && bridgeWs.readyState === WebSocket.OPEN) {
       bridgeWs.send(JSON.stringify({ type: "set_ai_call_auto_answer", enabled: next }));
+    }
+  };
+
+  const toggleWakeWord = async () => {
+    const next = !wakeWordEnabled;
+    setWakeWordEnabled(next);
+    if (brainWs && brainWs.readyState === WebSocket.OPEN) {
+      brainWs.send(JSON.stringify({ type: "set_wake_word", enabled: next }));
+    }
+    if (!isRealTauri()) {
+      await fetch("/api/voice/prefs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ wakeWordEnabled: next }),
+      }).catch(() => {});
+    }
+  };
+
+  const cycleWhisperMode = async () => {
+    const next: "auto" | "on" | "off" =
+      whisperMode === "auto" ? "on" : whisperMode === "on" ? "off" : "auto";
+    setWhisperMode(next);
+    const hour = new Date().getHours();
+    setWhisperActive(next === "on" || (next === "auto" && hour >= 0 && hour < 6));
+    if (brainWs && brainWs.readyState === WebSocket.OPEN) {
+      brainWs.send(JSON.stringify({ type: "set_whisper_mode", mode: next }));
+    }
+    if (!isRealTauri()) {
+      try {
+        const resp = await fetch("/api/voice/prefs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ whisperMode: next }),
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (typeof data.whisperActive === "boolean") {
+            setWhisperActive(data.whisperActive);
+          }
+        }
+      } catch {
+        // ignore in standalone preview
+      }
     }
   };
 
@@ -684,6 +760,24 @@ export const FloatingRobotHud: React.FC = () => {
                   >
                     <span className={`privacy-dot ${aiCallAutoAnswer ? "" : "paused"}`} />
                     <span>Auto-Answer: {aiCallAutoAnswer ? "On" : "Off"}</span>
+                  </button>
+                  <button
+                    className="privacy-dot-btn"
+                    onClick={() => void toggleWakeWord()}
+                    title={`Wake Word model: ${wakeWordModel}`}
+                  >
+                    <span className={`privacy-dot ${wakeWordEnabled ? "" : "paused"}`} />
+                    <span>Wake Word: {wakeWordEnabled ? "On" : "Off"}</span>
+                  </button>
+                  <button
+                    className="privacy-dot-btn"
+                    onClick={() => void cycleWhisperMode()}
+                    title="Midnight Whisper Mode: Auto (00:00-06:00), On (35% vol), Off"
+                  >
+                    <span className={`privacy-dot ${whisperActive ? "" : "paused"}`} />
+                    <span>
+                      Whisper: {whisperMode === "auto" ? "Auto" : whisperMode === "on" ? "On" : "Off"}
+                    </span>
                   </button>
                 </div>
                 {watcherAlert && (

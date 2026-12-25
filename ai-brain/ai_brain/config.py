@@ -18,11 +18,42 @@ KOKORO_DEFAULT_BASE_URL = "http://localhost:8880"
 KOKORO_DEFAULT_VOICE = "af_heart"
 WHISPER_DEFAULT_MODEL = "whisper-large-v3-turbo"
 PC_ROBOT_DEFAULT_BRIDGE_URL = "http://127.0.0.1:9420"
+WAKE_WORD_DEFAULT_MODEL = "HEY_jIGNESH"
+WAKE_WORD_DEFAULT_THRESHOLD = 0.55
+WHISPER_MODE_DEFAULT = "auto"
+WHISPER_VOLUME_DEFAULT = 0.35
 
 
 def _env_or_default(name: str, default: str) -> str:
     value = os.environ.get(name, "").strip()
     return value if value else default
+
+
+def _env_float(name: str, default: float, min_val: float, max_val: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return default
+    return max(min_val, min(max_val, parsed))
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _env_whisper_mode(name: str, default: str) -> Literal["auto", "on", "off"]:
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in ("auto", "on", "off"):
+        return raw  # type: ignore[return-value]
+    return default  # type: ignore[return-value]
 
 
 def ensure_v1_base_url(base_url: str, fallback: str) -> str:
@@ -62,6 +93,21 @@ class BrainConfig(BaseModel):
     )
     desktop_bridge_url: str = Field(
         default_factory=lambda: _env_or_default("PC_ROBOT_BRIDGE_URL", PC_ROBOT_DEFAULT_BRIDGE_URL)
+    )
+    wake_word_enabled: bool = Field(
+        default_factory=lambda: _env_bool("WAKE_WORD_ENABLED", True)
+    )
+    wake_word_model: str = Field(
+        default_factory=lambda: _env_or_default("WAKE_WORD_MODEL", WAKE_WORD_DEFAULT_MODEL)
+    )
+    wake_word_threshold: float = Field(
+        default_factory=lambda: _env_float("WAKE_WORD_THRESHOLD", WAKE_WORD_DEFAULT_THRESHOLD, 0.10, 0.99)
+    )
+    whisper_mode: Literal["auto", "on", "off"] = Field(
+        default_factory=lambda: _env_whisper_mode("WHISPER_MODE", WHISPER_MODE_DEFAULT)
+    )
+    whisper_volume: float = Field(
+        default_factory=lambda: _env_float("WHISPER_VOLUME", WHISPER_VOLUME_DEFAULT, 0.05, 1.0)
     )
     brain_ws_host: str = "127.0.0.1"
     brain_ws_port: int = 8765

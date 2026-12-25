@@ -45,6 +45,38 @@ interface ConfigStatus {
   kokoroVoice: string;
 }
 
+type WhisperMode = "auto" | "on" | "off";
+
+interface VoicePrefs {
+  wakeWordEnabled: boolean;
+  wakeWordModel: string;
+  wakeWordThreshold: number;
+  whisperMode: WhisperMode;
+  whisperVolume: number;
+  whisperActive: boolean;
+  volume: number;
+  rate: number;
+}
+
+const DEFAULT_VOICE_PREFS: VoicePrefs = {
+  wakeWordEnabled: true,
+  wakeWordModel: "HEY_jIGNESH",
+  wakeWordThreshold: 0.55,
+  whisperMode: "auto",
+  whisperVolume: 0.35,
+  whisperActive: false,
+  volume: 1.0,
+  rate: 1.0,
+};
+
+function computeLocalWhisperProfile(mode: WhisperMode, whisperVolume: number) {
+  const hour = new Date().getHours();
+  const whisperActive = mode === "on" || (mode === "auto" && hour >= 0 && hour < 6);
+  const volume = whisperActive ? Math.max(0.05, Math.min(1.0, whisperVolume)) : 1.0;
+  const rate = whisperActive ? 0.88 : 1.0;
+  return { whisperActive, volume, rate };
+}
+
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
 }
@@ -145,6 +177,7 @@ export const AssistantPage: React.FC = () => {
   const [autoSpeak, setAutoSpeak] = useState(false);
   const [ttsStatus, setTtsStatus] = useState<string | null>(null);
   const [isSpeaking, setIsSpeaking] = useState(false);
+  const [voicePrefs, setVoicePrefs] = useState<VoicePrefs>(DEFAULT_VOICE_PREFS);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
@@ -201,12 +234,47 @@ export const AssistantPage: React.FC = () => {
       .catch(() => {
         // Expected inside standalone Tauri desktop without Express proxy
       });
+    fetch("/api/voice/prefs")
+      .then((res) => (res.ok ? (res.json() as Promise<VoicePrefs>) : null))
+      .then((prefs) => {
+        if (active && prefs && (prefs.whisperMode === "auto" || prefs.whisperMode === "on" || prefs.whisperMode === "off")) {
+          setVoicePrefs(prefs);
+        }
+      })
+      .catch(() => {
+        // Safe fallback inside standalone Tauri desktop
+      });
     return () => {
       active = false;
       stopAudioPlayback();
       stopMicResources();
     };
   }, [stopAudioPlayback, stopMicResources]);
+
+  const updateVoicePrefs = useCallback(
+    async (patch: Partial<Pick<VoicePrefs, "wakeWordEnabled" | "whisperMode" | "whisperVolume">>) => {
+      setVoicePrefs((prev) => {
+        const nextMode = patch.whisperMode ?? prev.whisperMode;
+        const nextVol = patch.whisperVolume ?? prev.whisperVolume;
+        const profile = computeLocalWhisperProfile(nextMode, nextVol);
+        return { ...prev, ...patch, ...profile };
+      });
+      try {
+        const resp = await fetch("/api/voice/prefs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(patch),
+        });
+        if (resp.ok) {
+          const updated = (await resp.json()) as VoicePrefs;
+          setVoicePrefs(updated);
+        }
+      } catch {
+        // Keep local preference state without console error outside preview server
+      }
+    },
+    [],
+  );
 
   // Listen to Tauri assistant events when running on desktop.
   useEffect(() => {
@@ -286,8 +354,14 @@ export const AssistantPage: React.FC = () => {
         setIsSpeaking(false);
         return;
       }
+      const profile = computeLocalWhisperProfile(
+        voicePrefs.whisperMode,
+        voicePrefs.whisperVolume,
+      );
       window.speechSynthesis.cancel();
       const utter = new SpeechSynthesisUtterance(text);
+      utter.volume = profile.volume;
+      utter.rate = profile.rate;
       const wantsHindi =
         voiceId.startsWith("hf_") ||
         voiceId.startsWith("hm_") ||
@@ -310,12 +384,16 @@ export const AssistantPage: React.FC = () => {
       };
       setIsSpeaking(true);
       window.speechSynthesis.speak(utter);
+      const whisperNote = profile.whisperActive
+        ? ` · Whisper Mode (${Math.round(profile.volume * 100)}% vol)`
+        : "";
       setTtsStatus(
-        reason ||
-          `Local Kokoro not running — speaking with browser voice (${matchedVoice?.name ?? utter.lang}).`,
+        (reason ||
+          `Local Kokoro not running — speaking with browser voice (${matchedVoice?.name ?? utter.lang})`) +
+          `${whisperNote}.`,
       );
     },
-    [],
+    [voicePrefs.whisperMode, voicePrefs.whisperVolume],
   );
 
   const handleSpeakReply = useCallback(
@@ -331,6 +409,10 @@ export const AssistantPage: React.FC = () => {
       const text =
         (explicitText ?? lastAssistant?.content ?? "").trim() ||
         "Hello! SpeakoFlow voice reply is working.";
+      const profile = computeLocalWhisperProfile(
+        voicePrefs.whisperMode,
+        voicePrefs.whisperVolume,
+      );
 
       stopAudioPlayback();
       setTtsStatus(`Synthesizing with ${selectedVoice}...`);
@@ -349,6 +431,8 @@ export const AssistantPage: React.FC = () => {
           const url = URL.createObjectURL(blob);
           audioUrlRef.current = url;
           const audio = new Audio(url);
+          audio.volume = profile.volume;
+          audio.playbackRate = profile.rate;
           audioElRef.current = audio;
           audio.onended = () => stopAudioPlayback();
           audio.onerror = () => {
@@ -361,7 +445,10 @@ export const AssistantPage: React.FC = () => {
           };
           setIsSpeaking(true);
           await audio.play();
-          setTtsStatus(`Speaking via local Kokoro (${selectedVoice}).`);
+          const whisperNote = profile.whisperActive
+            ? ` · Whisper Mode (${Math.round(profile.volume * 100)}% vol)`
+            : "";
+          setTtsStatus(`Speaking via local Kokoro (${selectedVoice})${whisperNote}.`);
           return;
         }
       } catch {
@@ -384,7 +471,15 @@ export const AssistantPage: React.FC = () => {
       // 3) Instant browser speechSynthesis fallback
       speakWithBrowserFallback(text, selectedVoice);
     },
-    [isSpeaking, messages, selectedVoice, speakWithBrowserFallback, stopAudioPlayback],
+    [
+      isSpeaking,
+      messages,
+      selectedVoice,
+      speakWithBrowserFallback,
+      stopAudioPlayback,
+      voicePrefs.whisperMode,
+      voicePrefs.whisperVolume,
+    ],
   );
 
   const handleDirectAsk = async () => {
@@ -885,7 +980,45 @@ export const AssistantPage: React.FC = () => {
                   />
                   <span>Auto-speak replies</span>
                 </label>
+                <label className="flex items-center gap-2 text-xs text-muted">
+                  <span>Whisper Mode:</span>
+                  <select
+                    aria-label="Whisper Mode"
+                    value={voicePrefs.whisperMode}
+                    onChange={(e) =>
+                      void updateVoicePrefs({
+                        whisperMode: e.target.value as WhisperMode,
+                      })
+                    }
+                    className="rounded-lg border border-hairline bg-canvas px-2 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
+                  >
+                    <option value="auto">Auto (00:00–06:00)</option>
+                    <option value="on">
+                      On ({Math.round(voicePrefs.whisperVolume * 100)}%)
+                    </option>
+                    <option value="off">Off</option>
+                  </select>
+                </label>
+                <label
+                  className="inline-flex items-center gap-1.5 text-xs text-muted cursor-pointer"
+                  title={`Wake word model: ${voicePrefs.wakeWordModel} (threshold ${voicePrefs.wakeWordThreshold})`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={voicePrefs.wakeWordEnabled}
+                    onChange={(e) =>
+                      void updateVoicePrefs({ wakeWordEnabled: e.target.checked })
+                    }
+                    className="accent-accent"
+                  />
+                  <span>Wake Word ({voicePrefs.wakeWordModel})</span>
+                </label>
               </div>
+              {voicePrefs.whisperActive && (
+                <p className="text-xs text-muted">
+                  Midnight Whisper Mode is active ({Math.round(voicePrefs.volume * 100)}% volume, softened tone).
+                </p>
+              )}
 
               {/* Inline feedback messages (never fail silently) */}
               {askError && (

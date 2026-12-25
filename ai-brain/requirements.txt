@@ -3,5 +3,10 @@ httpx>=0.27.0
 websockets>=13.0
 faster-whisper>=1.1.0
 numpy>=1.26.0
+sounddevice>=0.4.6
 soundfile>=0.12.1
 pytest>=8.0.0
+
+# Optional lightweight Wake Word (~50-100 MB ONNX CPU) & Silero VAD (~10-20 MB):
+# pip install openwakeword>=0.6.0 silero-vad>=5.1
+

@@ -1357,13 +1357,44 @@ pub fn run(cli_args: CliArgs) {
         ];
         handler(invoke)
     }
+    fn pc_robot_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
+        let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+            pc_robot_commands::pc_robot_capture_screen_if_changed,
+            pc_robot_commands::pc_robot_set_screen_watching,
+            pc_robot_commands::pc_robot_get_screen_watching,
+            pc_robot_commands::pc_robot_uia_snapshot,
+            pc_robot_commands::pc_robot_execute_action,
+            pc_robot_commands::pc_robot_read_audit_log,
+            pc_robot_commands::pc_robot_replay_workflow,
+            pc_robot_commands::pc_robot_save_byo_settings,
+            pc_robot_commands::pc_robot_load_byo_settings,
+            pc_robot_commands::pc_robot_minimize_to_tray,
+            pc_robot_commands::pc_robot_kill_switch_status,
+            pc_robot_commands::pc_robot_trigger_kill_switch,
+            pc_robot_commands::pc_robot_reset_kill_switch,
+            pc_robot_commands::pc_robot_takeover_status,
+            pc_robot_commands::pc_robot_start_takeover,
+            pc_robot_commands::pc_robot_user_override,
+            pc_robot_commands::pc_robot_reset_takeover,
+            pc_robot_commands::pc_robot_browser_dom,
+            pc_robot_commands::pc_robot_list_skills,
+            pc_robot_commands::pc_robot_save_skill,
+            pc_robot_commands::pc_robot_delete_skill,
+            pc_robot_commands::pc_robot_skill_candidates,
+            pc_robot_commands::pc_robot_run_skill
+        ];
+        handler(invoke)
+    }
     let specta_handler = specta_builder.invoke_handler();
     let invoke_handler = move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
+        let cmd = invoke.message.command();
         if matches!(
-            invoke.message.command(),
+            cmd,
             "assistant_play_local_tts_chunk" | "assistant_conversation_audio"
         ) {
             raw_body_handler(invoke)
+        } else if cmd.starts_with("pc_robot_") {
+            pc_robot_handler(invoke)
         } else {
             specta_handler(invoke)
         }

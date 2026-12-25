@@ -56,6 +56,30 @@ ollama pull qwen2.5:3b
 
 ---
 
+## Custom Wake Word (`.onnx`), Silero VAD & Midnight Whisper Mode
+
+Install the optional lightweight CPU packages inside your Python venv:
+```powershell
+.\.venv\Scripts\python.exe -m pip install openwakeword silero-vad
+```
+*(If omitted, `--voice-loop` gracefully falls back to RMS energy detection without crashing.)*
+
+### Drop In a Custom Wake Word File
+1. Place your custom ONNX wake word file (e.g., `hey_buddy.onnx`) inside `models/` (all `*.onnx` files are already gitignored).
+2. Set the environment variable before launching (default pretrained/model: `HEY_jIGNESH`, threshold: `0.55`):
+   ```powershell
+   $env:WAKE_WORD_MODEL="models/hey_buddy.onnx"
+   $env:WAKE_WORD_THRESHOLD="0.55"
+   ```
+3. When `--voice-loop` runs, the assistant stays silent and sends **no audio to Groq Whisper** until the wake word triggers. Silero VAD then detects exact speech start and stop (ignoring fans, typing, and short noise bursts).
+
+### Midnight Whisper Mode
+- Controlled by `WHISPER_MODE` (`auto` / `on` / `off`, default `auto`) and `WHISPER_VOLUME` (default `0.35` = 35%).
+- In `auto` mode between `00:00` and `06:00` local time, playback volume automatically drops to 35% with a slightly softened speech rate across Kokoro, Windows SAPI, and browser speech fallback.
+- You can toggle **Wake Word** and **Whisper Mode** directly from the **Floating HUD** and **Assistant Settings** panel.
+
+---
+
 ## Android Bridge (Rooted Android + Termux over LAN / USB Tether)
 1. On your rooted Android phone inside Termux:
    ```bash

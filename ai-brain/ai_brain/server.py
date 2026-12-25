@@ -34,6 +34,15 @@ from ai_brain.online_gemini_live import (
 )
 from ai_brain.skills_store import SkillsStore
 from ai_brain.tool_bridge import PCActionBridge, requires_verbal_confirmation
+from ai_brain.wake_word import (
+    SileroVadDetector,
+    WakeWordDetector,
+    clamp_threshold,
+    clamp_volume,
+    compute_tts_profile,
+    normalize_whisper_mode,
+    scale_wav_pcm16_volume,
+)
 from ai_brain.watchers import BackgroundWatcherManager
 
 _MAX_TOOL_TURNS = 6
@@ -84,6 +93,11 @@ class AIBrainService:
             on_event=self._on_watcher_event,
             logs_dir=self.config.logs_dir,
         )
+        self.wake_word = WakeWordDetector(
+            model_name=self.config.wake_word_model,
+            threshold=self.config.wake_word_threshold,
+        )
+        self.vad = SileroVadDetector()
         self._ws_clients: Set[Any] = set()
         self._ws_loop: Optional[asyncio.AbstractEventLoop] = None
 
@@ -122,6 +136,7 @@ class AIBrainService:
 
     def status_badge(self) -> Dict[str, Any]:
         """Return ONLINE / OFFLINE status badge + v0.2.0 subsystem snapshot."""
+        tts_profile = compute_tts_profile(self.config.whisper_mode, self.config.whisper_volume)
         return {
             "version": "0.2.0",
             "badge": self.mode,
@@ -131,6 +146,16 @@ class AIBrainService:
             "skills_count": len(self.skills.list_skills()),
             "handoff": self.handoff.status(),
             "watchers_count": len(self.watchers.list_watchers()),
+            "wake_word_enabled": bool(self.config.wake_word_enabled),
+            "wake_word_model": self.config.wake_word_model,
+            "wake_word_threshold": float(self.config.wake_word_threshold),
+            "wake_word_available": bool(self.wake_word.available),
+            "silero_vad_available": bool(self.vad.available),
+            "whisper_mode": tts_profile["mode"],
+            "whisper_active": bool(tts_profile["active"]),
+            "whisper_volume": float(self.config.whisper_volume),
+            "tts_volume": float(tts_profile["volume"]),
+            "tts_rate": float(tts_profile["rate"]),
         }
 
     def cancel_current_speech(self) -> None:
@@ -550,6 +575,7 @@ class AIBrainService:
         if not cleaned or self.speech_cancelled:
             return "skipped"
 
+        profile = compute_tts_profile(self.config.whisper_mode, self.config.whisper_volume)
         kokoro_url = f"{ensure_v1_base_url(self.config.kokoro_base_url, KOKORO_DEFAULT_BASE_URL)}/audio/speech"
         try:
             with httpx.Client(timeout=httpx.Timeout(connect=2.0, read=15.0, write=5.0, pool=2.0)) as client:
@@ -559,11 +585,12 @@ class AIBrainService:
                         "model": "kokoro",
                         "input": cleaned,
                         "voice": self.config.kokoro_voice,
+                        "speed": profile["kokoro_speed"],
                         "response_format": "wav",
                     },
                 )
                 resp.raise_for_status()
-                wav_bytes = resp.content
+                wav_bytes = scale_wav_pcm16_volume(resp.content, profile["volume"])
             if self.speech_cancelled:
                 return "cancelled"
             if self._play_wav_bytes(wav_bytes):
@@ -578,6 +605,8 @@ class AIBrainService:
             try:
                 env = os.environ.copy()
                 env["SPEAKOFLOW_TTS_TEXT"] = cleaned
+                env["SPEAKOFLOW_TTS_VOL"] = str(profile["sapi_volume"])
+                env["SPEAKOFLOW_TTS_RATE"] = str(profile["sapi_rate"])
                 subprocess.run(
                     [
                         "powershell",
@@ -586,6 +615,8 @@ class AIBrainService:
                         "-Command",
                         "Add-Type -AssemblyName System.Speech; "
                         "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                        "$s.Volume = [int]$env:SPEAKOFLOW_TTS_VOL; "
+                        "$s.Rate = [int]$env:SPEAKOFLOW_TTS_RATE; "
                         "$s.Speak($env:SPEAKOFLOW_TTS_TEXT)",
                     ],
                     env=env,
@@ -648,31 +679,95 @@ class AIBrainService:
             return
 
         sample_rate = 16000
-        block_size = 1600
-        energy_threshold = 0.015
-        silence_blocks_to_end = 12
-        max_blocks = 150
+        block_size = 1280  # 80 ms @ 16 kHz (ideal for openwakeword + 2x 512-sample Silero VAD windows)
+        min_speech_blocks = 3
+        silence_blocks_to_end = 15  # ~1.2 s of silence after speech
+        max_wait_after_wake_blocks = 75  # ~6.0 s to start speaking after wake word
+        max_blocks = 188  # ~15 s max utterance length
+
+        if self.wake_word.available:
+            print(
+                f"[AI-BRAIN] Wake word ready: model='{self.wake_word.model_spec}' "
+                f"threshold={self.wake_word.threshold:.2f} enabled={self.config.wake_word_enabled}",
+                flush=True,
+            )
+        else:
+            print(
+                f"[AI-BRAIN] Wake word fallback active ({self.wake_word.error}). "
+                "Using direct VAD/energy listening.",
+                flush=True,
+            )
+
+        if self.vad.available:
+            print("[AI-BRAIN] Silero VAD active (ignores fans, typing, and noise bursts).", flush=True)
+        else:
+            print(f"[AI-BRAIN] VAD fallback active ({self.vad.error}).", flush=True)
 
         print("[AI-BRAIN] Hands-free voice loop active (Instant Router + Groq v0.2.0).", flush=True)
 
         while not stop_event.is_set():
             buffered: List[Any] = []
+            pre_roll: List[Any] = []
             speaking = False
+            voiced_count = 0
             silent_count = 0
+            wait_after_wake_count = 0
+            use_wake_gate = bool(self.config.wake_word_enabled and self.wake_word.available)
+            awake = not use_wake_gate
 
             try:
                 with sd.InputStream(samplerate=sample_rate, channels=1, dtype="float32", blocksize=block_size) as stream:
                     while not stop_event.is_set():
                         chunk, _ = stream.read(block_size)
-                        rms = float(np.sqrt(np.mean(np.square(chunk))))
-                        if not speaking:
-                            if rms >= energy_threshold:
-                                speaking = True
+                        use_wake_gate = bool(self.config.wake_word_enabled and self.wake_word.available)
+                        if not use_wake_gate:
+                            awake = True
+
+                        # Stage 1: Stay silent and do NOT hit Groq Whisper until wake word is heard.
+                        if not awake:
+                            pcm16_frame = np.clip(chunk.reshape(-1) * 32767.0, -32768, 32767).astype(np.int16)
+                            hit, score, label = self.wake_word.predict_pcm16(pcm16_frame)
+                            if hit:
+                                awake = True
+                                wait_after_wake_count = 0
+                                voiced_count = 0
                                 silent_count = 0
-                                buffered.append(chunk.copy())
+                                pre_roll.clear()
+                                self.wake_word.reset()
+                                print(
+                                    f"[WAKE] Detected '{label}' (score={score:.2f}) — listening for command...",
+                                    flush=True,
+                                )
+                            continue
+
+                        # Stage 2: Silero VAD (or RMS energy fallback) detects exact speech start & stop.
+                        is_voice, _conf = self.vad.is_speech(chunk, sample_rate)
+                        if not speaking:
+                            if is_voice:
+                                pre_roll.append(chunk.copy())
+                                if len(pre_roll) > 4:
+                                    pre_roll.pop(0)
+                                voiced_count += 1
+                                if voiced_count >= 2:
+                                    speaking = True
+                                    silent_count = 0
+                                    buffered.extend(pre_roll)
+                                    pre_roll.clear()
+                            else:
+                                voiced_count = 0
+                                pre_roll.clear()
+                                if use_wake_gate:
+                                    wait_after_wake_count += 1
+                                    if wait_after_wake_count >= max_wait_after_wake_blocks:
+                                        awake = False
+                                        wait_after_wake_count = 0
                         else:
                             buffered.append(chunk.copy())
-                            silent_count = silent_count + 1 if rms < energy_threshold else 0
+                            if is_voice:
+                                voiced_count += 1
+                                silent_count = 0
+                            else:
+                                silent_count += 1
                             if silent_count >= silence_blocks_to_end or len(buffered) >= max_blocks:
                                 break
             except Exception as exc:
@@ -680,7 +775,7 @@ class AIBrainService:
                 stop_event.wait(2.0)
                 continue
 
-            if not buffered or stop_event.is_set():
+            if not buffered or voiced_count < min_speech_blocks or stop_event.is_set():
                 continue
 
             audio = np.concatenate(buffered, axis=0)
@@ -855,6 +950,26 @@ class AIBrainService:
                             await websocket.send(json.dumps({"type": "memory_saved", "memory": saved}))
                         except Exception as exc:
                             await websocket.send(json.dumps({"type": "error", "error": str(exc)}))
+                    elif kind == "set_whisper_mode":
+                        if "mode" in msg:
+                            self.config.whisper_mode = normalize_whisper_mode(str(msg.get("mode") or "auto"))
+                        if "volume" in msg:
+                            self.config.whisper_volume = clamp_volume(msg.get("volume"))
+                        await websocket.send(json.dumps({"type": "status_badge", **self.status_badge()}))
+                    elif kind == "set_wake_word":
+                        if "enabled" in msg:
+                            self.config.wake_word_enabled = bool(msg.get("enabled"))
+                        new_threshold = None
+                        if "threshold" in msg:
+                            new_threshold = clamp_threshold(msg.get("threshold"))
+                            self.config.wake_word_threshold = new_threshold
+                            self.wake_word.set_threshold(new_threshold)
+                        if "model" in msg and str(msg.get("model") or "").strip():
+                            new_model = str(msg["model"]).strip()[:120]
+                            if new_model != self.config.wake_word_model:
+                                self.config.wake_word_model = new_model
+                                self.wake_word.reload(model_name=new_model, threshold=new_threshold)
+                        await websocket.send(json.dumps({"type": "status_badge", **self.status_badge()}))
             finally:
                 self._ws_clients.discard(websocket)
 

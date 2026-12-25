@@ -27,6 +27,21 @@ const DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434";
 const DEFAULT_OLLAMA_MODEL = "qwen2.5:3b";
 const DEFAULT_KOKORO_BASE_URL = "http://localhost:8880";
 const DEFAULT_PC_ROBOT_BRIDGE_URL = "http://127.0.0.1:9420";
+const DEFAULT_WAKE_WORD_MODEL = "HEY_jIGNESH";
+const DEFAULT_WAKE_WORD_THRESHOLD = 0.55;
+const DEFAULT_WHISPER_MODE = "auto";
+const DEFAULT_WHISPER_VOLUME = 0.35;
+const WAKE_WORD_MODEL_PATTERN = /^[a-zA-Z0-9_./\\-]{1,120}$/;
+
+type WhisperMode = "auto" | "on" | "off";
+
+interface VoicePrefs {
+  wakeWordEnabled: boolean;
+  wakeWordModel: string;
+  wakeWordThreshold: number;
+  whisperMode: WhisperMode;
+  whisperVolume: number;
+}
 
 const GROQ_CHAT_MODELS = [
   "openai/gpt-oss-120b",
@@ -113,9 +128,78 @@ app.get("/api/health", (_req: Request, res: Response) => {
   res.json({ ok: true });
 });
 
+function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, num));
+}
+
+function normalizeWhisperMode(value: unknown, fallback: WhisperMode = DEFAULT_WHISPER_MODE): WhisperMode {
+  const s = String(value ?? "").trim().toLowerCase();
+  if (s === "auto" || s === "on" || s === "off") return s;
+  return fallback;
+}
+
+function parseBoolEnv(name: string, fallback: boolean): boolean {
+  const s = (process.env[name] ?? "").trim().toLowerCase();
+  if (s === "1" || s === "true" || s === "yes" || s === "on") return true;
+  if (s === "0" || s === "false" || s === "no" || s === "off") return false;
+  return fallback;
+}
+
+function getDefaultVoicePrefs(): VoicePrefs {
+  const rawModel = readOptionalEnv("WAKE_WORD_MODEL", DEFAULT_WAKE_WORD_MODEL);
+  return {
+    wakeWordEnabled: parseBoolEnv("WAKE_WORD_ENABLED", true),
+    wakeWordModel: WAKE_WORD_MODEL_PATTERN.test(rawModel) ? rawModel : DEFAULT_WAKE_WORD_MODEL,
+    wakeWordThreshold: Number(
+      clampNumber(process.env.WAKE_WORD_THRESHOLD, 0.1, 0.99, DEFAULT_WAKE_WORD_THRESHOLD).toFixed(2),
+    ),
+    whisperMode: normalizeWhisperMode(process.env.WHISPER_MODE, DEFAULT_WHISPER_MODE),
+    whisperVolume: Number(
+      clampNumber(process.env.WHISPER_VOLUME, 0.05, 1.0, DEFAULT_WHISPER_VOLUME).toFixed(2),
+    ),
+  };
+}
+
+function computeWhisperProfile(prefs: VoicePrefs) {
+  const hour = new Date().getHours();
+  const whisperActive =
+    prefs.whisperMode === "on" || (prefs.whisperMode === "auto" && hour >= 0 && hour < 6);
+  const volume = whisperActive ? Number(clampNumber(prefs.whisperVolume, 0.05, 1.0, DEFAULT_WHISPER_VOLUME).toFixed(2)) : 1.0;
+  const rate = whisperActive ? 0.88 : 1.0;
+  const kokoroSpeed = whisperActive ? 0.9 : 1.0;
+  return {
+    ...prefs,
+    whisperActive,
+    volume,
+    rate,
+    kokoroSpeed,
+  };
+}
+
+function loadVoicePrefs(): VoicePrefs {
+  const defaults = getDefaultVoicePrefs();
+  try {
+    if (!fs.existsSync(VOICE_PREFS_FILE)) return defaults;
+    const raw = JSON.parse(fs.readFileSync(VOICE_PREFS_FILE, "utf8")) as Record<string, unknown>;
+    const rawModel = typeof raw.wakeWordModel === "string" ? raw.wakeWordModel.trim() : "";
+    return {
+      wakeWordEnabled: typeof raw.wakeWordEnabled === "boolean" ? raw.wakeWordEnabled : defaults.wakeWordEnabled,
+      wakeWordModel: WAKE_WORD_MODEL_PATTERN.test(rawModel) ? rawModel : defaults.wakeWordModel,
+      wakeWordThreshold: Number(clampNumber(raw.wakeWordThreshold, 0.1, 0.99, defaults.wakeWordThreshold).toFixed(2)),
+      whisperMode: normalizeWhisperMode(raw.whisperMode, defaults.whisperMode),
+      whisperVolume: Number(clampNumber(raw.whisperVolume, 0.05, 1.0, defaults.whisperVolume).toFixed(2)),
+    };
+  } catch {
+    return defaults;
+  }
+}
+
 // Safe runtime configuration status (never returns API keys or secrets).
 app.get("/api/config/status", (_req: Request, res: Response) => {
   const cfg = getRuntimeConfig();
+  const voice = computeWhisperProfile(loadVoicePrefs());
   res.json({
     groqConfigured: cfg.groqApiKey.length > 0,
     groqPrimaryModel: GROQ_CHAT_MODELS[0],
@@ -126,8 +210,52 @@ app.get("/api/config/status", (_req: Request, res: Response) => {
     ollamaConfigured: cfg.ollamaBaseUrl.length > 0,
     kokoroConfigured: cfg.kokoroBaseUrl.length > 0,
     pcRobotBridgeConfigured: cfg.pcRobotBridgeUrl.length > 0,
+    wakeWordEnabled: voice.wakeWordEnabled,
+    wakeWordModel: voice.wakeWordModel,
+    wakeWordThreshold: voice.wakeWordThreshold,
+    whisperMode: voice.whisperMode,
+    whisperVolume: voice.whisperVolume,
+    whisperActive: voice.whisperActive,
   });
 });
+
+// Wake Word & Midnight Whisper Mode preferences (persisted in logs/voice_prefs.json)
+app.get("/api/voice/prefs", (_req: Request, res: Response) => {
+  res.json(computeWhisperProfile(loadVoicePrefs()));
+});
+
+app.post(
+  "/api/voice/prefs",
+  express.json({ limit: "32kb" }),
+  (req: Request, res: Response) => {
+    const current = loadVoicePrefs();
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawModel = typeof body.wakeWordModel === "string" ? body.wakeWordModel.trim() : "";
+    if (rawModel && !WAKE_WORD_MODEL_PATTERN.test(rawModel)) {
+      res.status(400).json({ error: "Invalid wake word model name or path." });
+      return;
+    }
+    const next: VoicePrefs = {
+      wakeWordEnabled:
+        typeof body.wakeWordEnabled === "boolean" ? body.wakeWordEnabled : current.wakeWordEnabled,
+      wakeWordModel: rawModel || current.wakeWordModel,
+      wakeWordThreshold:
+        body.wakeWordThreshold !== undefined
+          ? Number(clampNumber(body.wakeWordThreshold, 0.1, 0.99, current.wakeWordThreshold).toFixed(2))
+          : current.wakeWordThreshold,
+      whisperMode:
+        body.whisperMode !== undefined
+          ? normalizeWhisperMode(body.whisperMode, current.whisperMode)
+          : current.whisperMode,
+      whisperVolume:
+        body.whisperVolume !== undefined
+          ? Number(clampNumber(body.whisperVolume, 0.05, 1.0, current.whisperVolume).toFixed(2))
+          : current.whisperVolume,
+    };
+    writeJsonAtomic(VOICE_PREFS_FILE, next);
+    res.json(computeWhisperProfile(next));
+  },
+);
 
 // Check whether local Kokoro-FastAPI server is reachable (never hangs or throws).
 app.get("/api/tts/status", async (_req: Request, res: Response) => {
@@ -393,6 +521,7 @@ app.post(
       return;
     }
 
+    const voiceProfile = computeWhisperProfile(loadVoicePrefs());
     const endpoint = `${normalizeV1Base(cfg.kokoroBaseUrl)}/audio/speech`;
     try {
       const upstream = await fetch(endpoint, {
@@ -404,6 +533,7 @@ app.post(
           model: "kokoro",
           input: text.slice(0, 2000),
           voice,
+          speed: voiceProfile.kokoroSpeed,
           response_format: "mp3",
         }),
         signal: AbortSignal.timeout(2500),
@@ -413,6 +543,9 @@ app.post(
         res.json({
           fallback: true,
           voice,
+          whisperActive: voiceProfile.whisperActive,
+          volume: voiceProfile.volume,
+          rate: voiceProfile.rate,
           reason: `Kokoro server returned HTTP ${upstream.status}.`,
         });
         return;
@@ -424,6 +557,9 @@ app.post(
         res.json({
           fallback: true,
           voice,
+          whisperActive: voiceProfile.whisperActive,
+          volume: voiceProfile.volume,
+          rate: voiceProfile.rate,
           reason: "Kokoro returned empty audio.",
         });
         return;
@@ -432,11 +568,17 @@ app.post(
       res.setHeader("Content-Type", contentType);
       res.setHeader("X-TTS-Engine", "kokoro");
       res.setHeader("X-TTS-Voice", voice);
+      res.setHeader("X-Whisper-Active", String(voiceProfile.whisperActive));
+      res.setHeader("X-TTS-Volume", String(voiceProfile.volume));
+      res.setHeader("X-TTS-Rate", String(voiceProfile.rate));
       res.send(audioBytes);
     } catch {
       res.json({
         fallback: true,
         voice,
+        whisperActive: voiceProfile.whisperActive,
+        volume: voiceProfile.volume,
+        rate: voiceProfile.rate,
         reason:
           "Local Kokoro server is not running — falling back to browser speechSynthesis.",
       });
@@ -454,6 +596,7 @@ const SKILLS_FILE = path.join(LOGS_DIR, "skills.json");
 const ACTIONS_FILE = path.join(LOGS_DIR, "actions.jsonl");
 const MEMORY_FILE = path.join(LOGS_DIR, "memory.json");
 const WATCHERS_FILE = path.join(LOGS_DIR, "watchers.json");
+const VOICE_PREFS_FILE = path.join(LOGS_DIR, "voice_prefs.json");
 
 const ALLOWED_SKILL_KINDS = new Set([
   "cli_command",

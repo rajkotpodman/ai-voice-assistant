@@ -1,7 +1,7 @@
 [project]
 name = "ai-brain"
-version = "0.1.0"
-description = "Python 3.11+ Pipecat realtime voice + vision brain for Windows 10/11 AI Voice Assistant"
+version = "0.2.0"
+description = "Python 3.11+ AI voice + vision + PC control brain for Windows 10/11 AI Voice Assistant"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
@@ -10,8 +10,11 @@ dependencies = [
   "websockets>=13.0",
   "faster-whisper>=1.1.0",
   "numpy>=1.26.0",
+  "sounddevice>=0.4.6",
   "soundfile>=0.12.1",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0.0"]
+voice = ["openwakeword>=0.6.0", "silero-vad>=5.1"]
+
