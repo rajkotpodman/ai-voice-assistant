@@ -5,12 +5,14 @@
 //! - `GET  /health` -> service status, kill switch state, screen watching state
 //! - `GET  /uia`    -> active window title, visible buttons, and input fields
 //!                     (also supports `?max_elements=N` and `POST /uia` for compatibility)
+//! - `GET  /screen` -> on-demand screenshot resized to max 960x540 JPEG (base64 data URL)
 //! - `POST /action` -> execute L0–L4 `ActionRequest` with kill switch, destructive
 //!                     command blocklist, and `logs/actions.jsonl` audit logging.
 
+use base64::Engine;
 use pc_robot::{
-    capture_browser_dom, capture_uia_snapshot, execute_action, global_kill_switch, global_takeover,
-    ActionError, ActionRequest, AuditLogger, SkillsStore,
+    capture_browser_dom, capture_screen_frame, capture_uia_snapshot, execute_action,
+    global_kill_switch, global_takeover, ActionError, ActionRequest, AuditLogger, SkillsStore,
 };
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -328,6 +330,34 @@ fn handle_connection(mut stream: TcpStream) -> std::io::Result<()> {
                 .clamp(1, MAX_UIA_ELEMENTS);
             respond_uia(&mut stream, max_elements, origin.as_deref())
         }
+        ("GET", "/screen") => {
+            let max_width = parse_query_u32(query, "max_width").unwrap_or(960).clamp(160, 1920);
+            let max_height = parse_query_u32(query, "max_height").unwrap_or(540).clamp(90, 1080);
+            let quality = parse_query_u32(query, "quality").unwrap_or(75).clamp(30, 92) as u8;
+            respond_screen(&mut stream, max_width, max_height, quality, origin.as_deref())
+        }
+        ("POST", "/screen") => {
+            let val: serde_json::Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let max_width = val
+                .get("max_width")
+                .and_then(|n| n.as_u64())
+                .map(|n| n as u32)
+                .unwrap_or(960)
+                .clamp(160, 1920);
+            let max_height = val
+                .get("max_height")
+                .and_then(|n| n.as_u64())
+                .map(|n| n as u32)
+                .unwrap_or(540)
+                .clamp(90, 1080);
+            let quality = val
+                .get("quality")
+                .and_then(|n| n.as_u64())
+                .map(|n| n as u8)
+                .unwrap_or(75)
+                .clamp(30, 92);
+            respond_screen(&mut stream, max_width, max_height, quality, origin.as_deref())
+        }
         ("POST", "/action") => {
             let request: ActionRequest = match serde_json::from_slice(&body) {
                 Ok(req) => req,
@@ -466,12 +496,55 @@ fn respond_uia(
     }
 }
 
+fn respond_screen(
+    stream: &mut TcpStream,
+    max_width: u32,
+    max_height: u32,
+    quality: u8,
+    origin: Option<&str>,
+) -> std::io::Result<()> {
+    match capture_screen_frame(max_width, max_height, quality) {
+        Ok(frame) => {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&frame.jpeg_bytes);
+            write_json_response(
+                stream,
+                200,
+                "OK",
+                &json!({
+                    "status": "ok",
+                    "mime_type": "image/jpeg",
+                    "width": frame.width,
+                    "height": frame.height,
+                    "size_bytes": frame.jpeg_bytes.len(),
+                    "image_base64": encoded,
+                    "data_url": format!("data:image/jpeg;base64,{encoded}")
+                }),
+                origin,
+            )
+        }
+        Err(err) => write_json_response(
+            stream,
+            500,
+            "Internal Server Error",
+            &json!({
+                "status": "error",
+                "error": err.to_string()
+            }),
+            origin,
+        ),
+    }
+}
+
 fn parse_max_elements_query(query: Option<&str>) -> Option<usize> {
+    parse_query_u32(query, "max_elements").map(|n| n as usize)
+}
+
+fn parse_query_u32(query: Option<&str>, key: &str) -> Option<u32> {
     let q = query?;
     for pair in q.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
-            if k == "max_elements" {
-                return v.parse::<usize>().ok();
+            if k == key {
+                return v.parse::<u32>().ok();
             }
         }
     }

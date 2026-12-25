@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { platform } from "@tauri-apps/plugin-os";
+import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Copy, Minus, Square, X } from "lucide-react";
 import { toast } from "sonner";
@@ -87,6 +88,12 @@ export const TitleBar: React.FC<TitleBarProps> = ({
         toast.info(t("window.minimize"));
       }
       return;
+    }
+    try {
+      await invoke("pc_robot_minimize_to_avatar");
+      return;
+    } catch {
+      // Fallback to native minimize if avatar window is unavailable
     }
     try {
       await appWindow.minimize();

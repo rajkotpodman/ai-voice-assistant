@@ -22,8 +22,8 @@ pub use browser_dom::{
     HandoffSignal,
 };
 pub use screen_perception::{
-    capture_uia_snapshot, CapturedFrame, DirtyRect, ScreenPerceptionConfig, ScreenPerceptionEngine,
-    UiaElement, UiaSnapshot,
+    capture_screen_frame, capture_uia_snapshot, CapturedFrame, DirtyRect, ScreenPerceptionConfig,
+    ScreenPerceptionEngine, UiaElement, UiaSnapshot,
 };
 pub use security::{global_kill_switch, AuditEntry, AuditLogger, KillSwitch};
 pub use skills::{SkillCandidate, SkillsStore, VoiceSkill};

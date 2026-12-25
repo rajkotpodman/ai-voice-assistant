@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import wave
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -37,13 +38,78 @@ from ai_brain.tool_bridge import PCActionBridge, requires_verbal_confirmation
 from ai_brain.wake_word import (
     SileroVadDetector,
     WakeWordDetector,
+    clamp_answer_delay,
     clamp_threshold,
     clamp_volume,
     compute_tts_profile,
+    load_voice_prefs,
+    normalize_phone_mode,
     normalize_whisper_mode,
+    save_voice_prefs,
     scale_wav_pcm16_volume,
 )
 from ai_brain.watchers import BackgroundWatcherManager
+
+MODE_PROMPTS: Dict[str, str] = {
+    "call": (
+        "You are answering a live phone call on behalf of Jignesh.\n"
+        "Reply in 1–2 short, natural, polite spoken sentences only.\n"
+        "Never use markdown, bullet points, asterisks, emojis, or long explanations."
+    ),
+    "pc_control": (
+        "When controlling Windows apps (Word, Excel, Paint, Blender, MP3/video editors, or browsers), "
+        "always inspect UIA text or Browser DOM first.\n"
+        "Call `capture_screen` vision ONLY when UIA/DOM lacks the needed details "
+        "(e.g., canvas, timelines, waveforms, 3D viewports) or when the user explicitly asks you to look at the screen.\n"
+        "Keep actions minimal, accurate, and confirm the result briefly."
+    ),
+    "chat": SYSTEM_INSTRUCTION,
+}
+_PC_CONTROL_TEXT_RE = re.compile(
+    r"\b(?:"
+    r"word|excel|powerpoint|paint|mspaint|blender|mp3|audio\s+editor|video\s+editor|"
+    r"cutter|joiner|audacity|premiere|davinci|capcut|vlc|photoshop|notepad|explorer|"
+    r"chrome|edge|firefox|brave|browser|window|desktop|screen|screenshot|capture_screen|"
+    r"look\s+at\s+(?:my\s+|the\s+)?screen|what(?:'s|\s+is)\s+on\s+(?:my\s+|the\s+)?screen|"
+    r"click|double[\s-]?click|right[\s-]?click|scroll|drag|type|paste|press|shortcut|hotkey|"
+    r"open|launch|close|minimize|maximize|switch\s+to|focus|save|export|render|trim|crop|cut|draw|"
+    r"button|menu|tab|field|dom|uia|powershell|cmd|command|run\s+skill|volume|mute|lock"
+    r")\b",
+    re.I,
+)
+_PC_APP_WINDOW_RE = re.compile(
+    r"\b(?:word|excel|paint|blender|audacity|premiere|davinci|capcut|mp3|video\s+editor|photoshop)\b",
+    re.I,
+)
+_MARKDOWN_NOISE_RE = re.compile(r"[`*_~#>\[\]]+")
+
+
+def select_mode_prompt(
+    user_text: str,
+    call_mode: bool = False,
+    uia_summary: str = "",
+) -> tuple[str, str]:
+    """Lazily pick strictly ONE runtime mode prompt ('call', 'pc_control', or 'chat')."""
+    if call_mode:
+        return "call", MODE_PROMPTS["call"]
+    if _PC_CONTROL_TEXT_RE.search(user_text or ""):
+        return "pc_control", MODE_PROMPTS["pc_control"]
+    # Also activate pc_control if a visual/editing app window is in focus and text hints at doing something
+    first_line = (uia_summary or "").splitlines()[0] if uia_summary else ""
+    if first_line and _PC_APP_WINDOW_RE.search(first_line) and re.search(
+        r"\b(?:this|here|that|fix|edit|help|show|find|where|adjust|change|select|delete|undo)\b",
+        user_text or "",
+        re.I,
+    ):
+        return "pc_control", MODE_PROMPTS["pc_control"]
+    return "chat", MODE_PROMPTS["chat"]
+
+
+def _clean_spoken_phone_reply(text: str) -> str:
+    cleaned = _MARKDOWN_NOISE_RE.sub("", text or "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
 
 _MAX_TOOL_TURNS = 6
 _MAX_HISTORY_MESSAGES = 12
@@ -93,6 +159,31 @@ class AIBrainService:
             on_event=self._on_watcher_event,
             logs_dir=self.config.logs_dir,
         )
+        # Reload persisted HUD voice toggles (wake word + midnight whisper mode)
+        persisted_prefs = load_voice_prefs(
+            self.config.logs_dir,
+            defaults={
+                "wakeWordEnabled": self.config.wake_word_enabled,
+                "wakeWordModel": self.config.wake_word_model,
+                "wakeWordThreshold": self.config.wake_word_threshold,
+                "whisperMode": self.config.whisper_mode,
+                "whisperVolume": self.config.whisper_volume,
+                "autoConnectPhone": self.config.auto_connect_phone,
+                "preferredPhoneMode": self.config.preferred_phone_mode,
+                "autoAnswerDelaySec": self.config.auto_answer_delay_sec,
+                "useScrcpy": self.config.use_scrcpy,
+            },
+        )
+        self.config.wake_word_enabled = bool(persisted_prefs["wakeWordEnabled"])
+        self.config.wake_word_model = str(persisted_prefs["wakeWordModel"])
+        self.config.wake_word_threshold = float(persisted_prefs["wakeWordThreshold"])
+        self.config.whisper_mode = persisted_prefs["whisperMode"]
+        self.config.whisper_volume = float(persisted_prefs["whisperVolume"])
+        self.config.auto_connect_phone = bool(persisted_prefs["autoConnectPhone"])
+        self.config.preferred_phone_mode = persisted_prefs["preferredPhoneMode"]
+        self.config.auto_answer_delay_sec = int(persisted_prefs["autoAnswerDelaySec"])
+        self.config.use_scrcpy = bool(persisted_prefs["useScrcpy"])
+
         self.wake_word = WakeWordDetector(
             model_name=self.config.wake_word_model,
             threshold=self.config.wake_word_threshold,
@@ -100,8 +191,31 @@ class AIBrainService:
         self.vad = SileroVadDetector()
         self._ws_clients: Set[Any] = set()
         self._ws_loop: Optional[asyncio.AbstractEventLoop] = None
+        self.avatar_state: str = "idle"
+
+        # Phone Link / Incoming Call Mode state
+        self.call_mode: bool = False
+        self.call_active_caller: str = ""
+        self.call_transcript: List[Dict[str, str]] = []
+        self.call_started_at: float = 0.0
+        self.phone_link_status: Dict[str, Any] = {
+            "label": "Disconnected",
+            "transport": "none",
+            "connected": False,
+            "caller": "",
+            "device_name": "",
+            "audio_route": "",
+            "prompt": "",
+        }
 
         self.speech_cancelled = False
+        self._speech_lock = threading.Lock()
+        self._speech_stop_event = threading.Event()
+        self._is_speaking = threading.Event()
+        self._speech_thread: Optional[threading.Thread] = None
+        self._speech_proc: Optional[subprocess.Popen[Any]] = None
+        self._speech_gen: int = 0
+
         self.mode: NetworkMode = "OFFLINE"
         self.backend_label: str = ""
         self.pending_confirmation: Optional[Dict[str, Any]] = None
@@ -120,10 +234,21 @@ class AIBrainService:
     def _on_watcher_event(self, event: Dict[str, Any]) -> None:
         msg = str(event.get("message") or "Watcher alert.")
         print(f"[WATCHER] {msg}", flush=True)
-        threading.Thread(target=self.speak_text, args=(msg,), daemon=True).start()
+        self.speak_text_async(msg)
         loop = self._ws_loop
         if loop and self._ws_clients:
             payload = json.dumps({"type": "watcher_event", **event})
+            for ws in list(self._ws_clients):
+                try:
+                    asyncio.run_coroutine_threadsafe(ws.send(payload), loop)
+                except Exception:
+                    pass
+
+    def _broadcast_avatar_state(self, state: str) -> None:
+        self.avatar_state = state
+        loop = self._ws_loop
+        if loop and self._ws_clients:
+            payload = json.dumps({"type": "avatar_state", "state": state})
             for ws in list(self._ws_clients):
                 try:
                     asyncio.run_coroutine_threadsafe(ws.send(payload), loop)
@@ -156,11 +281,149 @@ class AIBrainService:
             "whisper_volume": float(self.config.whisper_volume),
             "tts_volume": float(tts_profile["volume"]),
             "tts_rate": float(tts_profile["rate"]),
+            "avatar_state": self.avatar_state,
+            "auto_connect_phone": bool(self.config.auto_connect_phone),
+            "preferred_phone_mode": self.config.preferred_phone_mode,
+            "auto_answer_delay_sec": int(self.config.auto_answer_delay_sec),
+            "use_scrcpy": bool(self.config.use_scrcpy),
+            "call_mode": bool(self.call_mode),
+            "phone_link": dict(self.phone_link_status),
         }
+
+    def _broadcast_ws_event(self, payload_dict: Dict[str, Any]) -> None:
+        loop = self._ws_loop
+        if loop and self._ws_clients:
+            payload = json.dumps(payload_dict)
+            for ws in list(self._ws_clients):
+                try:
+                    asyncio.run_coroutine_threadsafe(ws.send(payload), loop)
+                except Exception:
+                    pass
+
+    def enter_call_mode(self, caller: str = "", greeting: Optional[str] = None) -> None:
+        """Switch ai-brain into polite, concise Call Mode with Silero VAD + barge-in."""
+        clean_caller = (caller or "").strip() or "Unknown caller"
+        greet = (greeting or "").strip() or self.config.call_greeting
+        self.call_mode = True
+        self.call_active_caller = clean_caller
+        self.call_transcript = []
+        self.call_started_at = time.monotonic()
+        self.phone_link_status = {
+            **self.phone_link_status,
+            "connected": True,
+            "label": "In Call",
+            "caller": clean_caller,
+            "prompt": "",
+        }
+        self._broadcast_ws_event({"type": "phone_link_status", **self.phone_link_status, "call_mode": True})
+        self._broadcast_ws_event({"type": "phone_toast", "message": f"Call Mode active with {clean_caller}."})
+        self.speak_text_async(greet)
+
+    def exit_call_mode(self, summary: Optional[str] = None, caller: str = "") -> str:
+        """Exit Call Mode, persist 2-3 line summary in SQLite FTS5 memory, and notify HUD."""
+        use_caller = (caller or "").strip() or self.call_active_caller or "Unknown caller"
+        turns = list(self.call_transcript)
+        duration = (time.monotonic() - self.call_started_at) if self.call_started_at > 0 else 0.0
+        if not (summary or "").strip():
+            caller_msgs = [
+                str(t.get("text") or "").strip()
+                for t in turns
+                if str(t.get("speaker") or "").lower() in ("caller", "user")
+            ]
+            reason = caller_msgs[0][:120] if caller_msgs else "No spoken message captured."
+            summary_text = (
+                f"Call from {use_caller} ({int(round(duration))}s, {len(turns)} turn(s)).\n"
+                f"Reason: {reason}"
+            )
+        else:
+            summary_text = str(summary).strip()
+
+        try:
+            self.memory.remember(summary_text, kind="call_summary", tags=f"call,{use_caller}")
+        except Exception as exc:
+            print(f"[AI-BRAIN] Could not save call summary to memory: {exc}", flush=True)
+
+        self.cancel_current_speech()
+        self.call_mode = False
+        self.call_active_caller = ""
+        self.call_transcript = []
+        self.call_started_at = 0.0
+        self._broadcast_avatar_state("idle")
+        self._broadcast_ws_event({"type": "phone_toast", "message": summary_text})
+        self._broadcast_ws_event({"type": "phone_link_status", **self.phone_link_status, "call_mode": False})
+        return summary_text
+
+    def _persist_voice_prefs(self) -> None:
+        """Persist current Wake Word, Whisper Mode, and Phone Link toggles to logs/voice_prefs.json."""
+        try:
+            save_voice_prefs(
+                self.config.logs_dir,
+                {
+                    "wakeWordEnabled": bool(self.config.wake_word_enabled),
+                    "wakeWordModel": self.config.wake_word_model,
+                    "wakeWordThreshold": float(self.config.wake_word_threshold),
+                    "whisperMode": self.config.whisper_mode,
+                    "whisperVolume": float(self.config.whisper_volume),
+                    "autoConnectPhone": bool(self.config.auto_connect_phone),
+                    "preferredPhoneMode": self.config.preferred_phone_mode,
+                    "autoAnswerDelaySec": int(self.config.auto_answer_delay_sec),
+                    "useScrcpy": bool(self.config.use_scrcpy),
+                },
+            )
+        except Exception as exc:
+            print(f"[AI-BRAIN] Could not save voice_prefs.json: {exc}", flush=True)
+
+    @staticmethod
+    def _get_wav_duration_seconds(wav_bytes: bytes) -> float:
+        try:
+            with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                rate = wf.getframerate()
+                frames = wf.getnframes()
+                if rate > 0 and frames > 0:
+                    return max(0.1, min(120.0, frames / float(rate)))
+        except Exception:
+            pass
+        return 3.0
+
+    @staticmethod
+    def _terminate_proc(proc: Optional[subprocess.Popen[Any]]) -> None:
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=0.25)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
     def cancel_current_speech(self) -> None:
         """Immediate barge-in cancellation when user interrupts AI playback."""
-        self.speech_cancelled = True
+        with self._speech_lock:
+            self.speech_cancelled = True
+            self._speech_gen += 1
+            self._speech_stop_event.set()
+            self._is_speaking.clear()
+            proc = self._speech_proc
+            self._speech_proc = None
+
+        if sys.platform == "win32":
+            try:
+                import winsound
+
+                winsound.PlaySound(None, winsound.SND_PURGE)
+            except Exception:
+                pass
+        else:
+            try:
+                import sounddevice as sd
+
+                sd.stop()
+            except Exception:
+                pass
+
+        self._terminate_proc(proc)
 
     def _trim_history(self) -> None:
         if len(self.conversation_history) > _MAX_HISTORY_MESSAGES:
@@ -394,8 +657,13 @@ class AIBrainService:
         context_parts.append(f"USER COMMAND:\n{user_text}")
         user_content = "\n\n".join(context_parts)
 
+        active_mode, active_system_prompt = select_mode_prompt(
+            user_text,
+            call_mode=self.call_mode,
+            uia_summary=uia_summary,
+        )
         messages: List[Dict[str, Any]] = [
-            {"role": "system", "content": SYSTEM_INSTRUCTION},
+            {"role": "system", "content": active_system_prompt},
             *self.conversation_history,
             {"role": "user", "content": user_content},
         ]
@@ -403,15 +671,53 @@ class AIBrainService:
         skill_tools = self.skills.build_groq_tool_declarations()
         tool_results: List[Dict[str, Any]] = []
         used_model = self.config.groq_models[0]
+        screenshot_taken = False
+        has_vision_image = False
+        vision_used = False
 
         try:
             for _ in range(_MAX_TOOL_TURNS):
-                response = self.groq_backup.chat_messages_with_tools(
-                    messages,
-                    allow_tools=True,
-                    extra_tools=skill_tools,
-                )
+                try:
+                    response = self.groq_backup.chat_messages_with_tools(
+                        messages,
+                        allow_tools=True,
+                        extra_tools=skill_tools,
+                        require_vision=has_vision_image,
+                    )
+                except Exception as vision_exc:
+                    if not has_vision_image:
+                        raise
+                    # Active Groq key/model doesn't support image input — fall back cleanly to text-only.
+                    print(
+                        f"[AI-BRAIN] Vision model unavailable ({vision_exc}); falling back to text model.",
+                        flush=True,
+                    )
+                    messages = [
+                        (
+                            {
+                                "role": "user",
+                                "content": (
+                                    "[A screenshot was captured, but the active Groq model/key does not support "
+                                    "image input. Respond using the active UIA context and mention briefly that "
+                                    "live vision isn't enabled on the active model.]"
+                                ),
+                            }
+                            if m.get("role") == "user" and isinstance(m.get("content"), list)
+                            else m
+                        )
+                        for m in messages
+                    ]
+                    has_vision_image = False
+                    response = self.groq_backup.chat_messages_with_tools(
+                        messages,
+                        allow_tools=False,
+                        extra_tools=skill_tools,
+                        require_vision=False,
+                    )
+
                 used_model = str(response.get("model") or used_model)
+                if response.get("vision_used"):
+                    vision_used = True
                 tool_calls = response.get("tool_calls") or []
                 content = (response.get("content") or "").strip()
 
@@ -425,6 +731,7 @@ class AIBrainService:
                         "route": "groq",
                         "reply": reply,
                         "model": used_model,
+                        "vision_used": vision_used,
                         "backend": self.backend_label,
                         "tool_results": tool_results,
                     }
@@ -435,6 +742,8 @@ class AIBrainService:
                     "tool_calls": tool_calls,
                 }
                 messages.append(assistant_msg)
+                pending_vision_data_url: Optional[str] = None
+                pending_vision_meta: Dict[str, Any] = {}
 
                 for tc in tool_calls:
                     fn = tc.get("function") or {}
@@ -467,7 +776,37 @@ class AIBrainService:
                             "tool_results": tool_results,
                         }
 
-                    exec_result = self._execute_local_tool(tool_name, args, confirmed=confirmed)
+                    if tool_name == "capture_screen":
+                        if screenshot_taken:
+                            exec_result = {
+                                "status": "skipped",
+                                "note": "A screenshot was already captured for this turn. Answer using the attached image.",
+                            }
+                        else:
+                            raw_screen = self._execute_local_tool(tool_name, args, confirmed=confirmed)
+                            if raw_screen.get("status") == "ok" and raw_screen.get("data_url"):
+                                screenshot_taken = True
+                                pending_vision_data_url = str(raw_screen["data_url"])
+                                pending_vision_meta = {
+                                    "mime_type": raw_screen.get("mime_type", "image/jpeg"),
+                                    "width": raw_screen.get("width", 960),
+                                    "height": raw_screen.get("height", 540),
+                                    "size_bytes": raw_screen.get("size_bytes", 0),
+                                }
+                                exec_result = {
+                                    "status": "ok",
+                                    "has_image": True,
+                                    **pending_vision_meta,
+                                    "note": "Screenshot attached in the following user message for visual inspection.",
+                                }
+                            else:
+                                exec_result = {
+                                    "status": "error",
+                                    "error": str(raw_screen.get("error") or "Screen capture unavailable."),
+                                }
+                    else:
+                        exec_result = self._execute_local_tool(tool_name, args, confirmed=confirmed)
+
                     tool_results.append({"tool": tool_name, "args": args, "output": exec_result})
 
                     # Instant USER_CONTROL hand-back guard!
@@ -504,6 +843,29 @@ class AIBrainService:
                         }
                     )
 
+                # Attach the screenshot ONLY after all contiguous role="tool" messages for this turn.
+                if pending_vision_data_url:
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": (
+                                        f"[On-demand screenshot ({pending_vision_meta['width']}x"
+                                        f"{pending_vision_meta['height']}) from capture_screen. "
+                                        "Use it to answer the user's request.]"
+                                    ),
+                                },
+                                {
+                                    "type": "image_url",
+                                    "image_url": {"url": pending_vision_data_url},
+                                },
+                            ],
+                        }
+                    )
+                    has_vision_image = True
+
             fallback_reply = "I ran those steps on your PC."
             self.conversation_history.append({"role": "user", "content": user_text})
             self.conversation_history.append({"role": "assistant", "content": fallback_reply})
@@ -513,6 +875,7 @@ class AIBrainService:
                 "route": "groq",
                 "reply": fallback_reply,
                 "model": used_model,
+                "vision_used": vision_used,
                 "backend": self.backend_label,
                 "tool_results": tool_results,
             }
@@ -523,6 +886,7 @@ class AIBrainService:
                 "reply": f"Sorry, I hit an error contacting Groq: {exc}",
                 "error": str(exc),
                 "model": used_model,
+                "vision_used": vision_used,
                 "backend": self.backend_label,
                 "tool_results": tool_results,
             }
@@ -569,74 +933,166 @@ class AIBrainService:
                 "tool_results": [],
             }
 
-    def speak_text(self, text: str) -> str:
+    def speak_text_async(self, text: str) -> Optional[threading.Thread]:
+        """Start interruptible TTS playback on a daemon thread so the mic loop can barge in."""
+        cleaned = (text or "").strip()
+        if not cleaned:
+            self._broadcast_avatar_state("idle")
+            return None
+
+        self.cancel_current_speech()
+        with self._speech_lock:
+            self.speech_cancelled = False
+            self._speech_gen += 1
+            gen = self._speech_gen
+            stop_event = threading.Event()
+            self._speech_stop_event = stop_event
+            self._is_speaking.set()
+
+        self._broadcast_avatar_state("speaking")
+        thread = threading.Thread(
+            target=self.speak_text,
+            args=(cleaned,),
+            kwargs={"_gen": gen, "_stop_event": stop_event},
+            daemon=True,
+        )
+        with self._speech_lock:
+            self._speech_thread = thread
+        thread.start()
+        return thread
+
+    def speak_text(
+        self,
+        text: str,
+        _gen: Optional[int] = None,
+        _stop_event: Optional[threading.Event] = None,
+    ) -> str:
         """Speak reply via local Kokoro-FastAPI, falling back safely to Windows SAPI if Kokoro is offline."""
         cleaned = (text or "").strip()
-        if not cleaned or self.speech_cancelled:
+        if not cleaned:
             return "skipped"
 
-        profile = compute_tts_profile(self.config.whisper_mode, self.config.whisper_volume)
-        kokoro_url = f"{ensure_v1_base_url(self.config.kokoro_base_url, KOKORO_DEFAULT_BASE_URL)}/audio/speech"
-        try:
-            with httpx.Client(timeout=httpx.Timeout(connect=2.0, read=15.0, write=5.0, pool=2.0)) as client:
-                resp = client.post(
-                    kokoro_url,
-                    json={
-                        "model": "kokoro",
-                        "input": cleaned,
-                        "voice": self.config.kokoro_voice,
-                        "speed": profile["kokoro_speed"],
-                        "response_format": "wav",
-                    },
-                )
-                resp.raise_for_status()
-                wav_bytes = scale_wav_pcm16_volume(resp.content, profile["volume"])
+        if _gen is None or _stop_event is None:
             if self.speech_cancelled:
+                return "skipped"
+            with self._speech_lock:
+                self._speech_gen += 1
+                gen = self._speech_gen
+                stop_event = threading.Event()
+                self._speech_stop_event = stop_event
+                self._is_speaking.set()
+            self._broadcast_avatar_state("speaking")
+        else:
+            gen = _gen
+            stop_event = _stop_event
+
+        should_set_idle = False
+        try:
+            if stop_event.is_set():
                 return "cancelled"
-            if self._play_wav_bytes(wav_bytes):
-                return "kokoro"
-        except Exception:
-            pass
 
-        if self.speech_cancelled:
-            return "cancelled"
-
-        if sys.platform == "win32":
+            profile = compute_tts_profile(self.config.whisper_mode, self.config.whisper_volume)
+            kokoro_url = f"{ensure_v1_base_url(self.config.kokoro_base_url, KOKORO_DEFAULT_BASE_URL)}/audio/speech"
             try:
-                env = os.environ.copy()
-                env["SPEAKOFLOW_TTS_TEXT"] = cleaned
-                env["SPEAKOFLOW_TTS_VOL"] = str(profile["sapi_volume"])
-                env["SPEAKOFLOW_TTS_RATE"] = str(profile["sapi_rate"])
-                subprocess.run(
-                    [
-                        "powershell",
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-Command",
-                        "Add-Type -AssemblyName System.Speech; "
-                        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                        "$s.Volume = [int]$env:SPEAKOFLOW_TTS_VOL; "
-                        "$s.Rate = [int]$env:SPEAKOFLOW_TTS_RATE; "
-                        "$s.Speak($env:SPEAKOFLOW_TTS_TEXT)",
-                    ],
-                    env=env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=30,
-                    check=False,
-                )
-                return "sapi"
+                with httpx.Client(timeout=httpx.Timeout(connect=2.0, read=15.0, write=5.0, pool=2.0)) as client:
+                    resp = client.post(
+                        kokoro_url,
+                        json={
+                            "model": "kokoro",
+                            "input": cleaned,
+                            "voice": self.config.kokoro_voice,
+                            "speed": profile["kokoro_speed"],
+                            "response_format": "wav",
+                        },
+                    )
+                    resp.raise_for_status()
+                    wav_bytes = scale_wav_pcm16_volume(resp.content, profile["volume"])
+                if stop_event.is_set():
+                    return "cancelled"
+                if self._play_wav_bytes(wav_bytes, stop_event=stop_event):
+                    return "kokoro"
+                if stop_event.is_set():
+                    return "cancelled"
             except Exception:
-                return "none"
+                pass
 
-        return "none"
+            if stop_event.is_set():
+                return "cancelled"
 
-    def _play_wav_bytes(self, wav_bytes: bytes) -> bool:
+            if sys.platform == "win32":
+                proc: Optional[subprocess.Popen[Any]] = None
+                try:
+                    env = os.environ.copy()
+                    env["SPEAKOFLOW_TTS_TEXT"] = cleaned
+                    env["SPEAKOFLOW_TTS_VOL"] = str(profile["sapi_volume"])
+                    env["SPEAKOFLOW_TTS_RATE"] = str(profile["sapi_rate"])
+                    proc = subprocess.Popen(
+                        [
+                            "powershell",
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-Command",
+                            "Add-Type -AssemblyName System.Speech; "
+                            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                            "$s.Volume = [int]$env:SPEAKOFLOW_TTS_VOL; "
+                            "$s.Rate = [int]$env:SPEAKOFLOW_TTS_RATE; "
+                            "$s.Speak($env:SPEAKOFLOW_TTS_TEXT)",
+                        ],
+                        env=env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    with self._speech_lock:
+                        if self._speech_gen != gen or stop_event.is_set():
+                            stale = True
+                        else:
+                            self._speech_proc = proc
+                            stale = False
+                    if stale:
+                        self._terminate_proc(proc)
+                        return "cancelled"
+
+                    deadline = time.monotonic() + 30.0
+                    while proc.poll() is None:
+                        if stop_event.wait(timeout=0.05):
+                            self._terminate_proc(proc)
+                            return "cancelled"
+                        if time.monotonic() >= deadline:
+                            self._terminate_proc(proc)
+                            break
+                    return "cancelled" if stop_event.is_set() else "sapi"
+                except Exception:
+                    self._terminate_proc(proc)
+                    return "none"
+
+            return "none"
+        finally:
+            with self._speech_lock:
+                if self._speech_gen == gen:
+                    self._is_speaking.clear()
+                    self._speech_proc = None
+                    should_set_idle = True
+            if should_set_idle:
+                self._broadcast_avatar_state("idle")
+
+    def _play_wav_bytes(self, wav_bytes: bytes, stop_event: Optional[threading.Event] = None) -> bool:
+        ev = stop_event if stop_event is not None else self._speech_stop_event
+        if ev.is_set():
+            return False
+        duration = self._get_wav_duration_seconds(wav_bytes)
+
         if sys.platform == "win32":
             try:
                 import winsound
 
-                winsound.PlaySound(wav_bytes, winsound.SND_MEMORY)
+                winsound.PlaySound(
+                    wav_bytes,
+                    winsound.SND_MEMORY | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
+                )
+                interrupted = ev.wait(timeout=duration)
+                if interrupted:
+                    winsound.PlaySound(None, winsound.SND_PURGE)
+                    return False
                 return True
             except Exception:
                 return False
@@ -648,8 +1104,20 @@ class AIBrainService:
                 sample_rate = wf.getframerate()
                 frames = wf.readframes(wf.getnframes())
                 audio = np.frombuffer(frames, dtype=np.int16)
+            if ev.is_set():
+                return False
             sd.play(audio, samplerate=sample_rate)
-            sd.wait()
+            deadline = time.monotonic() + duration + 0.25
+            while time.monotonic() < deadline:
+                if ev.wait(timeout=0.05):
+                    sd.stop()
+                    return False
+                try:
+                    stream = sd.get_stream()
+                    if stream is not None and not stream.active:
+                        break
+                except Exception:
+                    pass
             return True
         except Exception:
             return False
@@ -681,6 +1149,7 @@ class AIBrainService:
         sample_rate = 16000
         block_size = 1280  # 80 ms @ 16 kHz (ideal for openwakeword + 2x 512-sample Silero VAD windows)
         min_speech_blocks = 3
+        barge_in_voiced_blocks = 3  # ~240 ms of speech interrupts active TTS playback
         silence_blocks_to_end = 15  # ~1.2 s of silence after speech
         max_wait_after_wake_blocks = 75  # ~6.0 s to start speaking after wake word
         max_blocks = 188  # ~15 s max utterance length
@@ -703,13 +1172,15 @@ class AIBrainService:
         else:
             print(f"[AI-BRAIN] VAD fallback active ({self.vad.error}).", flush=True)
 
-        print("[AI-BRAIN] Hands-free voice loop active (Instant Router + Groq v0.2.0).", flush=True)
+        print("[AI-BRAIN] Hands-free voice loop active (Instant Router + Groq v0.2.0 + Barge-In).", flush=True)
 
         while not stop_event.is_set():
             buffered: List[Any] = []
             pre_roll: List[Any] = []
+            barge_in_pre_roll: List[Any] = []
             speaking = False
             voiced_count = 0
+            barge_in_voiced_count = 0
             silent_count = 0
             wait_after_wake_count = 0
             use_wake_gate = bool(self.config.wake_word_enabled and self.wake_word.available)
@@ -719,11 +1190,46 @@ class AIBrainService:
                 with sd.InputStream(samplerate=sample_rate, channels=1, dtype="float32", blocksize=block_size) as stream:
                     while not stop_event.is_set():
                         chunk, _ = stream.read(block_size)
-                        use_wake_gate = bool(self.config.wake_word_enabled and self.wake_word.available)
+
+                        # Mid-sentence barge-in: keep listening via Silero VAD (or RMS fallback) while TTS plays.
+                        if self._is_speaking.is_set():
+                            is_voice, _conf = self.vad.is_speech(chunk, sample_rate)
+                            if is_voice:
+                                barge_in_pre_roll.append(chunk.copy())
+                                if len(barge_in_pre_roll) > 4:
+                                    barge_in_pre_roll.pop(0)
+                                barge_in_voiced_count += 1
+                                if barge_in_voiced_count >= barge_in_voiced_blocks:
+                                    print(
+                                        "[BARGE-IN] User interrupted speech — stopping playback and listening...",
+                                        flush=True,
+                                    )
+                                    self.cancel_current_speech()
+                                    self._broadcast_avatar_state("listening")
+                                    awake = True
+                                    speaking = True
+                                    voiced_count = barge_in_voiced_count
+                                    silent_count = 0
+                                    wait_after_wake_count = 0
+                                    buffered.extend(barge_in_pre_roll)
+                                    barge_in_pre_roll.clear()
+                                    barge_in_voiced_count = 0
+                            else:
+                                barge_in_voiced_count = 0
+                                barge_in_pre_roll.clear()
+                            continue
+
+                        if barge_in_voiced_count or barge_in_pre_roll:
+                            barge_in_voiced_count = 0
+                            barge_in_pre_roll.clear()
+
+                        use_wake_gate = bool(
+                            self.config.wake_word_enabled and self.wake_word.available and not self.call_mode
+                        )
                         if not use_wake_gate:
                             awake = True
 
-                        # Stage 1: Stay silent and do NOT hit Groq Whisper until wake word is heard.
+                        # Stage 1: Stay silent and do NOT hit Groq Whisper until wake word is heard (bypassed in Call Mode).
                         if not awake:
                             pcm16_frame = np.clip(chunk.reshape(-1) * 32767.0, -32768, 32767).astype(np.int16)
                             hit, score, label = self.wake_word.predict_pcm16(pcm16_frame)
@@ -734,6 +1240,7 @@ class AIBrainService:
                                 silent_count = 0
                                 pre_roll.clear()
                                 self.wake_word.reset()
+                                self._broadcast_avatar_state("listening")
                                 print(
                                     f"[WAKE] Detected '{label}' (score={score:.2f}) — listening for command...",
                                     flush=True,
@@ -797,12 +1304,25 @@ class AIBrainService:
             if len(transcript.strip()) < 2:
                 continue
 
-            print(f"[YOU] {transcript}", flush=True)
+            print(f"[{'CALLER' if self.call_mode else 'YOU'}] {transcript}", flush=True)
+            if self.call_mode:
+                self.call_transcript.append({"speaker": "caller", "text": transcript})
+            self._broadcast_avatar_state("thinking")
             result = self.run_command_loop(transcript)
+            if result.get("status") == "USER_CONTROL":
+                if self.call_mode:
+                    self.call_mode = False
+                self._broadcast_avatar_state("USER_CONTROL")
+                continue
             reply = str(result.get("reply") or "").strip()
+            if self.call_mode and reply:
+                reply = _clean_spoken_phone_reply(reply)
+                self.call_transcript.append({"speaker": "ai", "text": reply})
             if reply:
                 print(f"[ASSISTANT ({result.get('route', 'ai')})] {reply}", flush=True)
-                self.speak_text(reply)
+                self.speak_text_async(reply)
+            else:
+                self._broadcast_avatar_state("idle")
 
     async def serve(self, enable_voice_loop: bool = False) -> None:
         import websockets
@@ -848,6 +1368,7 @@ class AIBrainService:
 
                     if kind == "barge_in":
                         self.cancel_current_speech()
+                        self._broadcast_avatar_state("listening")
                         await websocket.send(json.dumps({"type": "barge_in_ack"}))
                     elif kind == "ping_status":
                         self.refresh_mode()
@@ -879,7 +1400,7 @@ class AIBrainService:
                             await websocket.send(json.dumps({"type": "handoff_required", **result["handoff"]}))
                         await websocket.send(json.dumps({"type": "assistant_reply", **result}))
                         if speak and result.get("reply"):
-                            asyncio.create_task(asyncio.to_thread(self.speak_text, str(result["reply"])))
+                            self.speak_text_async(str(result["reply"]))
                     elif kind == "confirm_pending":
                         approved = bool(msg.get("approved", False))
                         speak = bool(msg.get("speak", True))
@@ -890,7 +1411,7 @@ class AIBrainService:
                             await websocket.send(json.dumps({"type": "action_result", **action}))
                         await websocket.send(json.dumps({"type": "assistant_reply", **result}))
                         if speak and result.get("reply"):
-                            asyncio.create_task(asyncio.to_thread(self.speak_text, str(result["reply"])))
+                            self.speak_text_async(str(result["reply"]))
                     elif kind == "list_skills":
                         await websocket.send(json.dumps({"type": "skills_list", "skills": self.skills.list_skills()}))
                     elif kind == "get_skill_candidates":
@@ -955,6 +1476,7 @@ class AIBrainService:
                             self.config.whisper_mode = normalize_whisper_mode(str(msg.get("mode") or "auto"))
                         if "volume" in msg:
                             self.config.whisper_volume = clamp_volume(msg.get("volume"))
+                        self._persist_voice_prefs()
                         await websocket.send(json.dumps({"type": "status_badge", **self.status_badge()}))
                     elif kind == "set_wake_word":
                         if "enabled" in msg:
@@ -969,7 +1491,101 @@ class AIBrainService:
                             if new_model != self.config.wake_word_model:
                                 self.config.wake_word_model = new_model
                                 self.wake_word.reload(model_name=new_model, threshold=new_threshold)
+                        self._persist_voice_prefs()
                         await websocket.send(json.dumps({"type": "status_badge", **self.status_badge()}))
+                    elif kind == "set_phone_prefs":
+                        if "autoConnectPhone" in msg or "auto_connect_phone" in msg:
+                            self.config.auto_connect_phone = bool(
+                                msg.get("autoConnectPhone", msg.get("auto_connect_phone"))
+                            )
+                        if "preferredPhoneMode" in msg or "preferred_phone_mode" in msg:
+                            self.config.preferred_phone_mode = normalize_phone_mode(
+                                msg.get("preferredPhoneMode", msg.get("preferred_phone_mode")),
+                                self.config.preferred_phone_mode,
+                            )  # type: ignore[assignment]
+                        if "autoAnswerDelaySec" in msg or "auto_answer_delay_sec" in msg:
+                            self.config.auto_answer_delay_sec = clamp_answer_delay(
+                                msg.get("autoAnswerDelaySec", msg.get("auto_answer_delay_sec")),
+                                self.config.auto_answer_delay_sec,
+                            )
+                        if "useScrcpy" in msg or "use_scrcpy" in msg:
+                            self.config.use_scrcpy = bool(msg.get("useScrcpy", msg.get("use_scrcpy")))
+                        self._persist_voice_prefs()
+                        self._broadcast_ws_event({"type": "status_badge", **self.status_badge()})
+                    elif kind == "phone_link_event":
+                        ev_name = str(msg.get("event") or "").strip().lower()
+                        if ev_name == "connected":
+                            prompt = str(msg.get("prompt") or "")
+                            self.phone_link_status = {
+                                "connected": True,
+                                "transport": str(msg.get("transport") or "bluetooth"),
+                                "label": str(msg.get("label") or "Bluetooth Connected"),
+                                "device_name": str(msg.get("device_name") or ""),
+                                "audio_route": str(msg.get("audio_route") or ""),
+                                "caller": "",
+                                "prompt": prompt if not msg.get("auto_configure") else "",
+                            }
+                            self._broadcast_ws_event({"type": "phone_link_status", **self.phone_link_status})
+                            if prompt:
+                                self._broadcast_ws_event({"type": "phone_toast", "message": prompt})
+                                self.speak_text_async(prompt)
+                        elif ev_name == "disconnected":
+                            if self.call_mode:
+                                self.exit_call_mode(caller=self.call_active_caller)
+                            self.phone_link_status = {
+                                "connected": False,
+                                "transport": "none",
+                                "label": "Disconnected",
+                                "device_name": "",
+                                "audio_route": "",
+                                "caller": "",
+                                "prompt": "",
+                            }
+                            self._broadcast_avatar_state("idle")
+                            self._broadcast_ws_event({"type": "phone_link_status", **self.phone_link_status})
+                            self._broadcast_ws_event(
+                                {
+                                    "type": "phone_toast",
+                                    "message": "Phone disconnected. Normal PC mic and speaker restored.",
+                                }
+                            )
+                        elif ev_name == "ringing":
+                            caller = str(msg.get("caller") or "Unknown")
+                            delay_sec = clamp_answer_delay(msg.get("delay_sec"), self.config.auto_answer_delay_sec)
+                            self.phone_link_status = {
+                                **self.phone_link_status,
+                                "connected": True,
+                                "label": "Ringing",
+                                "caller": caller,
+                            }
+                            self._broadcast_ws_event({"type": "phone_link_status", **self.phone_link_status})
+                            self._broadcast_ws_event(
+                                {
+                                    "type": "phone_toast",
+                                    "message": f"Incoming call from {caller} (auto-answer in {delay_sec}s).",
+                                }
+                            )
+                        elif ev_name == "call_started":
+                            self.enter_call_mode(
+                                caller=str(msg.get("caller") or "Unknown"),
+                                greeting=str(msg.get("greeting") or self.config.call_greeting),
+                            )
+                        elif ev_name == "call_ended":
+                            self.phone_link_status = {
+                                **self.phone_link_status,
+                                "label": str(msg.get("label") or "Disconnected"),
+                                "caller": "",
+                            }
+                            summary = self.exit_call_mode(
+                                summary=str(msg.get("summary") or ""),
+                                caller=str(msg.get("caller") or ""),
+                            )
+                            await websocket.send(json.dumps({"type": "call_summary_saved", "summary": summary}))
+                    elif kind == "cancel_incoming_call":
+                        self.cancel_current_speech()
+                        if self.call_mode:
+                            self.exit_call_mode(caller=self.call_active_caller)
+                        await websocket.send(json.dumps({"type": "phone_call_cancelled"}))
             finally:
                 self._ws_clients.discard(websocket)
 
@@ -981,6 +1597,7 @@ class AIBrainService:
                 )
                 await asyncio.Future()
         finally:
+            self.cancel_current_speech()
             self.watchers.stop()
             stop_event.set()
             if voice_thread is not None:

@@ -39,6 +39,18 @@ TOOL_DECLARATIONS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "capture_screen",
+        "description": "On-demand live screenshot vision (max 960x540 JPEG). Call ONLY when UIA text or browser DOM cannot inspect visual/canvas apps (e.g., Paint, MP3/audio editors, video editors, Blender, Word/Excel layout, charts). Do NOT call for ordinary text or voice chat.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "reason": {"type": "string", "description": "Short reason why visual inspection is needed."},
+                "max_width": {"type": "integer", "default": 960},
+                "max_height": {"type": "integer", "default": 540},
+            },
+        },
+    },
+    {
         "name": "run_saved_skill",
         "description": "Execute a named reusable voice skill saved in logs/skills.json (multi-step L0-L3 workflow).",
         "parameters": {
@@ -247,6 +259,45 @@ class PCActionBridge:
         except Exception as exc:
             return {"status": "error", "error": str(exc)}
 
+    def capture_screen(
+        self,
+        max_width: int = 960,
+        max_height: int = 540,
+        quality: int = 75,
+        timeout: float = 5.0,
+    ) -> Dict[str, Any]:
+        """Call GET /screen on the PC Robot bridge for an on-demand max 960x540 JPEG screenshot."""
+        w = max(160, min(int(max_width), 960))
+        h = max(90, min(int(max_height), 540))
+        q = max(30, min(int(quality), 92))
+        try:
+            with httpx.Client(timeout=timeout) as client:
+                resp = client.get(
+                    f"{self.bridge_url}/screen",
+                    params={"max_width": w, "max_height": h, "quality": q},
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            mime_type = str(data.get("mime_type") or "image/jpeg")
+            image_b64 = str(data.get("image_base64") or "").strip()
+            data_url = str(data.get("data_url") or "").strip()
+            if not data_url and image_b64:
+                data_url = f"data:{mime_type};base64,{image_b64}"
+            if not data_url:
+                return {"status": "error", "error": "Bridge /screen returned empty image payload."}
+            return {
+                "status": "ok",
+                "mime_type": mime_type,
+                "width": int(data.get("width") or w),
+                "height": int(data.get("height") or h),
+                "size_bytes": int(data.get("size_bytes") or 0),
+                "image_base64": image_b64,
+                "data_url": data_url,
+                "source": "pc_robot_bridge",
+            }
+        except Exception as exc:
+            return {"status": "error", "error": str(exc)}
+
     def get_takeover_status(self, timeout: float = 1.5) -> Dict[str, Any]:
         try:
             with httpx.Client(timeout=timeout) as client:
@@ -293,6 +344,20 @@ class PCActionBridge:
         if tool_name == "read_browser_dom":
             res = self.read_browser_dom(int(args.get("max_elements", 100)))
             self._audit("read_browser_dom", "active_browser", res.get("status") == "ok", "DOM Mode extraction")
+            return res
+
+        if tool_name == "capture_screen":
+            reason = str(args.get("reason") or "on-demand visual inspection")[:120]
+            res = self.capture_screen(
+                max_width=int(args.get("max_width", 960)),
+                max_height=int(args.get("max_height", 540)),
+            )
+            detail = (
+                f"{reason} ({res.get('width')}x{res.get('height')}, {res.get('size_bytes')}B)"
+                if res.get("status") == "ok"
+                else str(res.get("error") or "capture failed")
+            )
+            self._audit("capture_screen", "active_screen", res.get("status") == "ok", detail)
             return res
 
         prompt = requires_verbal_confirmation(tool_name, args)

@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { Mic, Send, Square, Trash2, Volume2, VolumeX } from "lucide-react";
 import { commands } from "@/bindings";
 import { isRealTauri } from "@/lib/runtime";
+import { publishAvatarState } from "@/lib/avatarState";
 import { Button } from "@/components/ui/Button";
 import { useSettings } from "@/hooks/useSettings";
 import { useSettingCommand } from "@/hooks/useSettingCommand";
@@ -60,7 +61,7 @@ interface VoicePrefs {
 
 const DEFAULT_VOICE_PREFS: VoicePrefs = {
   wakeWordEnabled: true,
-  wakeWordModel: "HEY_jIGNESH",
+  wakeWordModel: "hey_jarvis",
   wakeWordThreshold: 0.55,
   whisperMode: "auto",
   whisperVolume: 0.35,
@@ -186,6 +187,18 @@ export const AssistantPage: React.FC = () => {
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (isSpeaking) {
+      publishAvatarState("speaking");
+    } else if (isRecording) {
+      publishAvatarState("listening");
+    } else if (asking || isTranscribing) {
+      publishAvatarState("thinking");
+    } else {
+      publishAvatarState("idle");
+    }
+  }, [asking, isRecording, isSpeaking, isTranscribing]);
 
   const stopAudioPlayback = useCallback(() => {
     if (audioElRef.current) {

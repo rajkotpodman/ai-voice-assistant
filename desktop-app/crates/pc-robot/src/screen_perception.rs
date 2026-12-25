@@ -119,6 +119,59 @@ impl ScreenPerceptionEngine {
     }
 }
 
+/// Capture an on-demand screenshot resized to fit within `max_width x max_height` (preserving aspect ratio).
+pub fn capture_screen_frame(
+    max_width: u32,
+    max_height: u32,
+    jpeg_quality: u8,
+) -> Result<CapturedFrame> {
+    let raw_rgba = capture_primary_display_rgba()?;
+    let cap_w = max_width.clamp(160, 1920);
+    let cap_h = max_height.clamp(90, 1080);
+    let quality = jpeg_quality.clamp(30, 92);
+
+    let (src_w, src_h) = (raw_rgba.width(), raw_rgba.height());
+    let (out_w, out_h) = if src_w <= cap_w && src_h <= cap_h {
+        (src_w, src_h)
+    } else {
+        let scale = (cap_w as f32 / src_w as f32).min(cap_h as f32 / src_h as f32);
+        (
+            ((src_w as f32 * scale).round() as u32).max(1),
+            ((src_h as f32 * scale).round() as u32).max(1),
+        )
+    };
+
+    let resized_rgba = if out_w == src_w && out_h == src_h {
+        raw_rgba
+    } else {
+        image::imageops::resize(&raw_rgba, out_w, out_h, FilterType::Triangle)
+    };
+
+    let rgb = RgbImage::from_fn(out_w, out_h, |x, y| {
+        let p = resized_rgba.get_pixel(x, y);
+        image::Rgb([p[0], p[1], p[2]])
+    });
+
+    let mut jpeg_buf = Cursor::new(Vec::new());
+    let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_buf, quality);
+    encoder
+        .encode_image(&rgb)
+        .context("Failed to encode on-demand screenshot JPEG")?;
+
+    Ok(CapturedFrame {
+        width: out_w,
+        height: out_h,
+        jpeg_bytes: jpeg_buf.into_inner(),
+        changed_regions: vec![DirtyRect {
+            x: 0,
+            y: 0,
+            width: out_w,
+            height: out_h,
+        }],
+        changed_ratio: 1.0,
+    })
+}
+
 pub fn compute_dirty_regions(
     prev: &RgbImage,
     curr: &RgbImage,

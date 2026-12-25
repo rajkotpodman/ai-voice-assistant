@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { isRealTauri } from "@/lib/runtime";
+import { publishAvatarState } from "@/lib/avatarState";
 import { AmberTakeoverHalo, type TakeoverSnapshot } from "./AmberTakeoverHalo";
 import "./FloatingRobotHud.css";
 
@@ -99,11 +100,16 @@ export const FloatingRobotHud: React.FC = () => {
   const [halted, setHalted] = useState(false);
   const [androidConnected, setAndroidConnected] = useState(false);
   const [aiCallAutoAnswer, setAiCallAutoAnswer] = useState(false);
+  const [phoneStatus, setPhoneStatus] = useState<string>("Disconnected");
+  const [phoneMode, setPhoneMode] = useState<"bluetooth" | "cable" | "ask">("bluetooth");
+  const [useScrcpy, setUseScrcpy] = useState(false);
+  const [phonePrompt, setPhonePrompt] = useState("");
+  const [phoneToast, setPhoneToast] = useState("");
   const [bridgeWs, setBridgeWs] = useState<WebSocket | null>(null);
   const [brainWs, setBrainWs] = useState<WebSocket | null>(null);
   const [takeover, setTakeover] = useState<TakeoverSnapshot>(IDLE_TAKEOVER);
   const [wakeWordEnabled, setWakeWordEnabled] = useState(true);
-  const [wakeWordModel, setWakeWordModel] = useState("HEY_jIGNESH");
+  const [wakeWordModel, setWakeWordModel] = useState("hey_jarvis");
   const [whisperMode, setWhisperMode] = useState<"auto" | "on" | "off">("auto");
   const [whisperActive, setWhisperActive] = useState(false);
 
@@ -156,6 +162,14 @@ export const FloatingRobotHud: React.FC = () => {
           setWhisperMode(vpRes.whisperMode);
         }
         if (typeof vpRes.whisperActive === "boolean") setWhisperActive(vpRes.whisperActive);
+        if (
+          vpRes.preferredPhoneMode === "bluetooth" ||
+          vpRes.preferredPhoneMode === "cable" ||
+          vpRes.preferredPhoneMode === "ask"
+        ) {
+          setPhoneMode(vpRes.preferredPhoneMode);
+        }
+        if (typeof vpRes.useScrcpy === "boolean") setUseScrcpy(vpRes.useScrcpy);
       }
     } catch {
       // Safe fallback outside Express API
@@ -214,6 +228,39 @@ export const FloatingRobotHud: React.FC = () => {
             if (typeof data.whisper_active === "boolean") {
               setWhisperActive(data.whisper_active);
             }
+            if (
+              data.preferred_phone_mode === "bluetooth" ||
+              data.preferred_phone_mode === "cable" ||
+              data.preferred_phone_mode === "ask"
+            ) {
+              setPhoneMode(data.preferred_phone_mode);
+            }
+            if (typeof data.use_scrcpy === "boolean") {
+              setUseScrcpy(data.use_scrcpy);
+            }
+            if (data.phone_link && typeof data.phone_link.label === "string") {
+              setPhoneStatus(data.phone_link.label);
+            }
+            if (typeof data.avatar_state === "string") {
+              const s = data.avatar_state;
+              if (s === "idle" || s === "listening" || s === "thinking" || s === "speaking" || s === "USER_CONTROL") {
+                publishAvatarState(s);
+              }
+            }
+          } else if (data.type === "phone_link_status") {
+            if (typeof data.label === "string") setPhoneStatus(data.label);
+            if (typeof data.connected === "boolean") setAndroidConnected(data.connected);
+            if (typeof data.prompt === "string") setPhonePrompt(data.prompt);
+          } else if (data.type === "phone_toast" && data.message) {
+            setPhoneToast(String(data.message));
+          } else if (data.type === "avatar_state" && typeof data.state === "string") {
+            const s = data.state;
+            if (s === "idle" || s === "listening" || s === "thinking" || s === "speaking" || s === "USER_CONTROL") {
+              publishAvatarState(s);
+            }
+            if (s === "speaking" || s === "listening" || s === "idle") {
+              setVoiceState(s);
+            }
           } else if (data.type === "watcher_event" && data.message) {
             setWatcherAlert(String(data.message));
           } else if (data.type === "handoff_required" && data.message) {
@@ -241,6 +288,25 @@ export const FloatingRobotHud: React.FC = () => {
           if (data.type === "android_bridge_status") {
             setAndroidConnected(Boolean(data.android_connected));
             setAiCallAutoAnswer(Boolean(data.ai_call_auto_answer));
+            if (typeof data.phone_status === "string" && data.phone_status) {
+              setPhoneStatus(data.phone_status);
+            }
+            if (
+              data.preferred_phone_mode === "bluetooth" ||
+              data.preferred_phone_mode === "cable" ||
+              data.preferred_phone_mode === "ask"
+            ) {
+              setPhoneMode(data.preferred_phone_mode);
+            }
+            if (typeof data.use_scrcpy === "boolean") {
+              setUseScrcpy(data.use_scrcpy);
+            }
+            if (typeof data.phone_prompt === "string") {
+              setPhonePrompt(data.phone_prompt);
+            }
+            if (typeof data.phone_toast === "string" && data.phone_toast) {
+              setPhoneToast(data.phone_toast);
+            }
           }
         } catch {
           // ignore
@@ -279,6 +345,7 @@ export const FloatingRobotHud: React.FC = () => {
   };
 
   const handleUserOverride = useCallback(async (reason: string) => {
+    publishAvatarState("USER_CONTROL", reason);
     try {
       const resp = await fetch(robotUrl("/takeover"), {
         method: "POST",
@@ -303,6 +370,7 @@ export const FloatingRobotHud: React.FC = () => {
   }, []);
 
   const handleResetTakeover = useCallback(async () => {
+    publishAvatarState("idle");
     try {
       const resp = await fetch(robotUrl("/takeover"), {
         method: "POST",
@@ -324,6 +392,63 @@ export const FloatingRobotHud: React.FC = () => {
     setAiCallAutoAnswer(next);
     if (bridgeWs && bridgeWs.readyState === WebSocket.OPEN) {
       bridgeWs.send(JSON.stringify({ type: "set_ai_call_auto_answer", enabled: next }));
+    }
+  };
+
+  const cyclePhoneMode = async () => {
+    const next: "bluetooth" | "cable" | "ask" =
+      phoneMode === "bluetooth" ? "cable" : phoneMode === "cable" ? "ask" : "bluetooth";
+    setPhoneMode(next);
+    if (bridgeWs && bridgeWs.readyState === WebSocket.OPEN) {
+      bridgeWs.send(JSON.stringify({ type: "set_phone_mode", mode: next }));
+    }
+    if (brainWs && brainWs.readyState === WebSocket.OPEN) {
+      brainWs.send(JSON.stringify({ type: "set_phone_prefs", preferredPhoneMode: next }));
+    }
+    if (!isRealTauri()) {
+      await fetch("/api/voice/prefs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ preferredPhoneMode: next }),
+      }).catch(() => {});
+    }
+  };
+
+  const toggleUseScrcpy = async () => {
+    const next = !useScrcpy;
+    setUseScrcpy(next);
+    if (bridgeWs && bridgeWs.readyState === WebSocket.OPEN) {
+      bridgeWs.send(JSON.stringify({ type: "set_use_scrcpy", enabled: next }));
+    }
+    if (brainWs && brainWs.readyState === WebSocket.OPEN) {
+      brainWs.send(JSON.stringify({ type: "set_phone_prefs", useScrcpy: next }));
+    }
+    if (!isRealTauri()) {
+      await fetch("/api/voice/prefs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ useScrcpy: next }),
+      }).catch(() => {});
+    }
+  };
+
+  const cancelOrRejectCall = (reject: boolean) => {
+    if (bridgeWs && bridgeWs.readyState === WebSocket.OPEN) {
+      bridgeWs.send(
+        JSON.stringify({ type: reject ? "reject_incoming_call" : "cancel_incoming_call", reject }),
+      );
+    }
+    if (brainWs && brainWs.readyState === WebSocket.OPEN) {
+      brainWs.send(JSON.stringify({ type: "cancel_incoming_call" }));
+    }
+    setPhoneToast(reject ? "Incoming call rejected." : "Auto-answer cancelled.");
+  };
+
+  const respondPhonePrompt = (enable: boolean) => {
+    setPhonePrompt("");
+    setAiCallAutoAnswer(enable);
+    if (bridgeWs && bridgeWs.readyState === WebSocket.OPEN) {
+      bridgeWs.send(JSON.stringify({ type: "confirm_phone_call_mode", enabled: enable }));
     }
   };
 
@@ -750,17 +875,56 @@ export const FloatingRobotHud: React.FC = () => {
                   >
                     Test Amber Halo (3s)
                   </button>
-                  <span className={`hud-badge ${androidConnected ? "online" : "offline"}`}>
-                    Android: {androidConnected ? "Connected" : "Off"}
+                  <span
+                    className={`hud-badge ${
+                      phoneStatus === "In Call" || phoneStatus === "Ringing" || androidConnected
+                        ? "online"
+                        : "offline"
+                    }`}
+                    title="Phone Link status (Bluetooth priority, Cable fallback)"
+                  >
+                    Phone: {phoneStatus}
                   </span>
                   <button
                     className="privacy-dot-btn"
+                    onClick={() => void cyclePhoneMode()}
+                    title="Phone Link mode: Bluetooth (default) / Cable / Ask"
+                  >
+                    <span>
+                      Mode:{" "}
+                      {phoneMode === "bluetooth"
+                        ? "Bluetooth"
+                        : phoneMode === "cable"
+                          ? "Cable"
+                          : "Ask"}
+                    </span>
+                  </button>
+                  <button
+                    className="privacy-dot-btn"
                     onClick={toggleAiCallAutoAnswer}
-                    title="Toggle Termux + Root AI Call Auto-Answer"
+                    title="Toggle AI Call Auto-Answer"
                   >
                     <span className={`privacy-dot ${aiCallAutoAnswer ? "" : "paused"}`} />
                     <span>Auto-Answer: {aiCallAutoAnswer ? "On" : "Off"}</span>
                   </button>
+                  <button
+                    className="privacy-dot-btn"
+                    onClick={() => void toggleUseScrcpy()}
+                    title="Optional scrcpy screen mirror (off by default)"
+                  >
+                    <span className={`privacy-dot ${useScrcpy ? "" : "paused"}`} />
+                    <span>scrcpy: {useScrcpy ? "On" : "Off"}</span>
+                  </button>
+                  {(phoneStatus === "Ringing" || phoneStatus === "In Call") && (
+                    <button
+                      className="privacy-dot-btn"
+                      style={{ borderColor: "rgba(239,68,68,0.65)", color: "#fca5a5" }}
+                      onClick={() => cancelOrRejectCall(true)}
+                      title="Cancel auto-answer or reject incoming call"
+                    >
+                      <span>{phoneStatus === "Ringing" ? "Reject Call" : "End Call"}</span>
+                    </button>
+                  )}
                   <button
                     className="privacy-dot-btn"
                     onClick={() => void toggleWakeWord()}
@@ -780,6 +944,67 @@ export const FloatingRobotHud: React.FC = () => {
                     </span>
                   </button>
                 </div>
+                {phonePrompt && (
+                  <div
+                    style={{
+                      marginTop: "8px",
+                      padding: "6px 9px",
+                      borderRadius: "8px",
+                      background: "rgba(16,185,129,0.14)",
+                      border: "1px solid rgba(16,185,129,0.45)",
+                      color: "#a7f3d0",
+                      fontSize: "11px",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: "8px",
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <span>{phonePrompt}</span>
+                    <span style={{ display: "flex", gap: "6px" }}>
+                      <button
+                        className="privacy-dot-btn"
+                        onClick={() => respondPhonePrompt(true)}
+                      >
+                        Enable
+                      </button>
+                      <button
+                        className="privacy-dot-btn"
+                        onClick={() => respondPhonePrompt(false)}
+                      >
+                        Not Now
+                      </button>
+                    </span>
+                  </div>
+                )}
+                {phoneToast && !phonePrompt && (
+                  <div
+                    style={{
+                      marginTop: "8px",
+                      padding: "6px 9px",
+                      borderRadius: "8px",
+                      background: "rgba(56,189,248,0.12)",
+                      border: "1px solid rgba(56,189,248,0.4)",
+                      color: "#bae6fd",
+                      fontSize: "11px",
+                      display: "flex",
+                      justifyContent: "space-between",
+                      gap: "8px",
+                      whiteSpace: "pre-line",
+                    }}
+                  >
+                    <span>{phoneToast}</span>
+                    <button
+                      className="privacy-dot-btn"
+                      onClick={() => setPhoneToast("")}
+                      style={{ padding: "0 6px" }}
+                      title="Dismiss"
+                    >
+                      ×
+                    </button>
+                  </div>
+                )}
                 {watcherAlert && (
                   <div
                     style={{

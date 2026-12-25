@@ -2232,6 +2232,10 @@ const handlers: Record<string, (args: Json) => unknown> = {
     return results;
   },
   pc_robot_minimize_to_tray: () => null,
+  pc_robot_minimize_to_avatar: () => null,
+  pc_robot_restore_main_window: () => null,
+  pc_robot_show_avatar: () => null,
+  pc_robot_emit_avatar_state: () => null,
   pc_robot_takeover_status: () => ({
     state: "IDLE",
     halo_visible: false,

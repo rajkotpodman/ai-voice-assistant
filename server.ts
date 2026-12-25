@@ -27,13 +27,23 @@ const DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434";
 const DEFAULT_OLLAMA_MODEL = "qwen2.5:3b";
 const DEFAULT_KOKORO_BASE_URL = "http://localhost:8880";
 const DEFAULT_PC_ROBOT_BRIDGE_URL = "http://127.0.0.1:9420";
-const DEFAULT_WAKE_WORD_MODEL = "HEY_jIGNESH";
+const DEFAULT_WAKE_WORD_MODEL = "hey_jarvis";
 const DEFAULT_WAKE_WORD_THRESHOLD = 0.55;
 const DEFAULT_WHISPER_MODE = "auto";
 const DEFAULT_WHISPER_VOLUME = 0.35;
 const WAKE_WORD_MODEL_PATTERN = /^[a-zA-Z0-9_./\\-]{1,120}$/;
 
 type WhisperMode = "auto" | "on" | "off";
+type PhoneMode = "bluetooth" | "cable" | "ask";
+
+const DEFAULT_PHONE_MODE: PhoneMode = "bluetooth";
+const DEFAULT_AUTO_ANSWER_DELAY_SEC = 2;
+
+function normalizePhoneMode(value: unknown, fallback: PhoneMode = DEFAULT_PHONE_MODE): PhoneMode {
+  const raw = String(value ?? "").trim().toLowerCase();
+  if (raw === "bluetooth" || raw === "cable" || raw === "ask") return raw;
+  return fallback;
+}
 
 interface VoicePrefs {
   wakeWordEnabled: boolean;
@@ -41,6 +51,10 @@ interface VoicePrefs {
   wakeWordThreshold: number;
   whisperMode: WhisperMode;
   whisperVolume: number;
+  autoConnectPhone: boolean;
+  preferredPhoneMode: PhoneMode;
+  autoAnswerDelaySec: number;
+  useScrcpy: boolean;
 }
 
 const GROQ_CHAT_MODELS = [
@@ -128,6 +142,22 @@ app.get("/api/health", (_req: Request, res: Response) => {
   res.json({ ok: true });
 });
 
+// Check available avatar video loops (prevents 404 console noise for optional talking loops).
+app.get("/api/avatars/status", (_req: Request, res: Response) => {
+  const dirs = [
+    path.resolve(__dirname, "desktop-app", "public", "avatars"),
+    path.resolve(__dirname, "public", "avatars"),
+  ];
+  const exists = (filename: string) =>
+    dirs.some((d) => fs.existsSync(path.join(d, filename)));
+  res.json({
+    femaleIdle: exists("female_idle.mp4"),
+    maleIdle: exists("male_idle.mp4"),
+    femaleTalking: exists("female_talking.mp4"),
+    maleTalking: exists("male_talking.mp4"),
+  });
+});
+
 function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
   const num = Number(value);
   if (!Number.isFinite(num)) return fallback;
@@ -159,6 +189,12 @@ function getDefaultVoicePrefs(): VoicePrefs {
     whisperVolume: Number(
       clampNumber(process.env.WHISPER_VOLUME, 0.05, 1.0, DEFAULT_WHISPER_VOLUME).toFixed(2),
     ),
+    autoConnectPhone: parseBoolEnv("AUTO_CONNECT_PHONE", true),
+    preferredPhoneMode: normalizePhoneMode(process.env.PREFERRED_PHONE_MODE, DEFAULT_PHONE_MODE),
+    autoAnswerDelaySec: Math.round(
+      clampNumber(process.env.AUTO_ANSWER_DELAY_SEC, 0, 15, DEFAULT_AUTO_ANSWER_DELAY_SEC),
+    ),
+    useScrcpy: parseBoolEnv("USE_SCRCPY", false),
   };
 }
 
@@ -190,6 +226,13 @@ function loadVoicePrefs(): VoicePrefs {
       wakeWordThreshold: Number(clampNumber(raw.wakeWordThreshold, 0.1, 0.99, defaults.wakeWordThreshold).toFixed(2)),
       whisperMode: normalizeWhisperMode(raw.whisperMode, defaults.whisperMode),
       whisperVolume: Number(clampNumber(raw.whisperVolume, 0.05, 1.0, defaults.whisperVolume).toFixed(2)),
+      autoConnectPhone:
+        typeof raw.autoConnectPhone === "boolean" ? raw.autoConnectPhone : defaults.autoConnectPhone,
+      preferredPhoneMode: normalizePhoneMode(raw.preferredPhoneMode, defaults.preferredPhoneMode),
+      autoAnswerDelaySec: Math.round(
+        clampNumber(raw.autoAnswerDelaySec, 0, 15, defaults.autoAnswerDelaySec),
+      ),
+      useScrcpy: typeof raw.useScrcpy === "boolean" ? raw.useScrcpy : defaults.useScrcpy,
     };
   } catch {
     return defaults;
@@ -216,6 +259,10 @@ app.get("/api/config/status", (_req: Request, res: Response) => {
     whisperMode: voice.whisperMode,
     whisperVolume: voice.whisperVolume,
     whisperActive: voice.whisperActive,
+    autoConnectPhone: voice.autoConnectPhone,
+    preferredPhoneMode: voice.preferredPhoneMode,
+    autoAnswerDelaySec: voice.autoAnswerDelaySec,
+    useScrcpy: voice.useScrcpy,
   });
 });
 
@@ -251,6 +298,19 @@ app.post(
         body.whisperVolume !== undefined
           ? Number(clampNumber(body.whisperVolume, 0.05, 1.0, current.whisperVolume).toFixed(2))
           : current.whisperVolume,
+      autoConnectPhone:
+        typeof body.autoConnectPhone === "boolean"
+          ? body.autoConnectPhone
+          : current.autoConnectPhone,
+      preferredPhoneMode:
+        body.preferredPhoneMode !== undefined
+          ? normalizePhoneMode(body.preferredPhoneMode, current.preferredPhoneMode)
+          : current.preferredPhoneMode,
+      autoAnswerDelaySec:
+        body.autoAnswerDelaySec !== undefined
+          ? Math.round(clampNumber(body.autoAnswerDelaySec, 0, 15, current.autoAnswerDelaySec))
+          : current.autoAnswerDelaySec,
+      useScrcpy: typeof body.useScrcpy === "boolean" ? body.useScrcpy : current.useScrcpy,
     };
     writeJsonAtomic(VOICE_PREFS_FILE, next);
     res.json(computeWhisperProfile(next));
@@ -1345,6 +1405,10 @@ async function startServer() {
       }
       if (req.path === "/hud.html") {
         res.sendFile(path.join(distDir, "hud.html"));
+        return;
+      }
+      if (req.path === "/avatar.html") {
+        res.sendFile(path.join(distDir, "avatar.html"));
         return;
       }
       res.sendFile(path.join(distDir, "index.html"));

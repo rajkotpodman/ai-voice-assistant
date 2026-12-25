@@ -1381,7 +1381,11 @@ pub fn run(cli_args: CliArgs) {
             pc_robot_commands::pc_robot_save_skill,
             pc_robot_commands::pc_robot_delete_skill,
             pc_robot_commands::pc_robot_skill_candidates,
-            pc_robot_commands::pc_robot_run_skill
+            pc_robot_commands::pc_robot_run_skill,
+            pc_robot_commands::pc_robot_minimize_to_avatar,
+            pc_robot_commands::pc_robot_restore_main_window,
+            pc_robot_commands::pc_robot_show_avatar,
+            pc_robot_commands::pc_robot_emit_avatar_state
         ];
         handler(invoke)
     }

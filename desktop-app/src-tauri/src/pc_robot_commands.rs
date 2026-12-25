@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use tauri::{Emitter, Manager};
 
 static SCREEN_ENGINE: Lazy<Mutex<ScreenPerceptionEngine>> =
     Lazy::new(|| Mutex::new(ScreenPerceptionEngine::new(ScreenPerceptionConfig::default())));
@@ -193,6 +194,49 @@ pub fn pc_robot_load_byo_settings() -> Result<ByoAssistantSettings, String> {
 #[tauri::command]
 pub fn pc_robot_minimize_to_tray(window: tauri::Window) -> Result<(), String> {
     window.hide().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn pc_robot_minimize_to_avatar(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.hide();
+    }
+    if let Some(hud_win) = app.get_webview_window("floating-hud") {
+        let _ = hud_win.hide();
+    }
+    if let Some(avatar_win) = app.get_webview_window("avatar") {
+        let _ = avatar_win.unminimize();
+        avatar_win.show().map_err(|e| e.to_string())?;
+        let _ = avatar_win.set_always_on_top(true);
+        return Ok(());
+    }
+    Err("Avatar overlay window not found".to_string())
+}
+
+#[tauri::command]
+pub fn pc_robot_restore_main_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(avatar_win) = app.get_webview_window("avatar") {
+        let _ = avatar_win.hide();
+    }
+    crate::show_main_window(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn pc_robot_show_avatar(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(avatar_win) = app.get_webview_window("avatar") {
+        let _ = avatar_win.unminimize();
+        avatar_win.show().map_err(|e| e.to_string())?;
+        let _ = avatar_win.set_always_on_top(true);
+        return Ok(());
+    }
+    Err("Avatar overlay window not found".to_string())
+}
+
+#[tauri::command]
+pub fn pc_robot_emit_avatar_state(app: tauri::AppHandle, state: String) -> Result<(), String> {
+    app.emit("pc-robot-avatar-state", state)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

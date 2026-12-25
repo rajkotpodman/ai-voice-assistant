@@ -10,6 +10,7 @@ import "@fontsource/instrument-serif/400-italic.css";
 import "../App.css";
 import "../i18n";
 import TitleBar from "@/components/TitleBar";
+import { AvatarOverlay } from "@/components/AvatarOverlay";
 import { MainShell } from "@/components/shell/MainShell";
 import {
   INITIAL_NAVIGATION,
@@ -172,15 +173,23 @@ const PreviewApp: React.FC<{ initialStep: FlowStep }> = ({ initialStep }) => {
           onPreviewClose={handleClose}
         />
         {windowState === "minimized" ? (
-          <div className="flex flex-1 flex-col items-center justify-end bg-canvas-soft p-6">
-            <button
-              type="button"
-              onClick={() => setWindowState("open")}
-              className="flex items-center gap-3 rounded-xl border border-hairline bg-canvas px-4 py-2.5 text-sm font-medium text-ink shadow-md hover:bg-surface-muted cursor-pointer"
-            >
-              <span>SpeakoFlow (Minimized)</span>
-              <span className="text-xs text-accent">Restore</span>
-            </button>
+          <div className="relative flex flex-1 flex-col items-center justify-center bg-canvas-soft p-6">
+            <div className="max-w-xs rounded-2xl border border-hairline bg-canvas/80 px-5 py-4 text-center shadow-sm backdrop-blur">
+              <p className="text-sm font-medium text-ink">
+                Minimized to Avatar Overlay
+              </p>
+              <p className="mt-1 text-xs text-muted">
+                Drag the avatar anywhere, scroll or drag its corner to resize, and hover for controls.
+              </p>
+              <button
+                type="button"
+                onClick={() => setWindowState("open")}
+                className="mt-3 rounded-lg border border-hairline bg-surface-muted px-3 py-1.5 text-xs font-medium text-accent hover:bg-canvas cursor-pointer"
+              >
+                Restore Main Window
+              </button>
+            </div>
+            <AvatarOverlay onRestore={() => setWindowState("open")} />
           </div>
         ) : (
           <div className="flex min-h-0 flex-1 flex-col">

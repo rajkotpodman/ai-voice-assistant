@@ -11,6 +11,11 @@ from pydantic import BaseModel, Field
 NetworkMode = Literal["ONLINE", "OFFLINE"]
 
 GROQ_MODELS: Tuple[str, ...] = ("openai/gpt-oss-120b", "llama-3.3-70b-versatile")
+GROQ_VISION_MODELS: Tuple[str, ...] = (
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "meta-llama/llama-4-maverick-17b-128e-instruct",
+    "llama-3.2-11b-vision-preview",
+)
 GEMINI_LIVE_MODEL = "gemini-2.0-flash-exp"
 OLLAMA_DEFAULT_BASE_URL = "http://localhost:11434"
 OLLAMA_DEFAULT_MODEL = "qwen2.5:3b"
@@ -18,10 +23,12 @@ KOKORO_DEFAULT_BASE_URL = "http://localhost:8880"
 KOKORO_DEFAULT_VOICE = "af_heart"
 WHISPER_DEFAULT_MODEL = "whisper-large-v3-turbo"
 PC_ROBOT_DEFAULT_BRIDGE_URL = "http://127.0.0.1:9420"
-WAKE_WORD_DEFAULT_MODEL = "HEY_jIGNESH"
+WAKE_WORD_DEFAULT_MODEL = "hey_jarvis"
 WAKE_WORD_DEFAULT_THRESHOLD = 0.55
 WHISPER_MODE_DEFAULT = "auto"
 WHISPER_VOLUME_DEFAULT = 0.35
+PHONE_MODE_DEFAULT: Literal["bluetooth", "cable", "ask"] = "bluetooth"
+CALL_GREETING_DEFAULT = "Hello, this is Jignesh's AI assistant. How can I help you?"
 
 
 def _env_or_default(name: str, default: str) -> str:
@@ -76,6 +83,13 @@ class BrainConfig(BaseModel):
     gemini_api_key: str = Field(default_factory=lambda: os.environ.get("GEMINI_API_KEY", "").strip())
     gemini_live_model: str = GEMINI_LIVE_MODEL
     groq_models: Tuple[str, ...] = GROQ_MODELS
+    groq_vision_models: Tuple[str, ...] = Field(
+        default_factory=lambda: (
+            (os.environ.get("GROQ_VISION_MODEL", "").strip(),) + GROQ_VISION_MODELS
+            if os.environ.get("GROQ_VISION_MODEL", "").strip()
+            else GROQ_VISION_MODELS
+        )
+    )
     ollama_base_url: str = Field(
         default_factory=lambda: _env_or_default("OLLAMA_BASE_URL", OLLAMA_DEFAULT_BASE_URL)
     )
@@ -108,6 +122,17 @@ class BrainConfig(BaseModel):
     )
     whisper_volume: float = Field(
         default_factory=lambda: _env_float("WHISPER_VOLUME", WHISPER_VOLUME_DEFAULT, 0.05, 1.0)
+    )
+    auto_connect_phone: bool = Field(
+        default_factory=lambda: _env_bool("AUTO_CONNECT_PHONE", True)
+    )
+    preferred_phone_mode: Literal["bluetooth", "cable", "ask"] = PHONE_MODE_DEFAULT
+    auto_answer_delay_sec: int = 2
+    use_scrcpy: bool = Field(
+        default_factory=lambda: _env_bool("USE_SCRCPY", False)
+    )
+    call_greeting: str = Field(
+        default_factory=lambda: _env_or_default("CALL_GREETING", CALL_GREETING_DEFAULT)
     )
     brain_ws_host: str = "127.0.0.1"
     brain_ws_port: int = 8765

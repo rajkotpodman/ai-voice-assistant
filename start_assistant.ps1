@@ -1,12 +1,14 @@
 param(
     [switch]$Offline,
-    [switch]$NoVoiceLoop
+    [switch]$NoVoiceLoop,
+    [switch]$WithPhoneBridge
 )
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BrainDir = Join-Path $Root "ai-brain"
 $DesktopDir = Join-Path $Root "desktop-app"
+$AndroidBridgeDir = Join-Path $Root "android-bridge"
 
 $env:PC_ROBOT_BRIDGE_URL = "http://127.0.0.1:9420"
 if (-not $env:WHISPER_MODEL) { $env:WHISPER_MODEL = "whisper-large-v3-turbo" }
@@ -29,6 +31,17 @@ if ($Offline) { $BrainArgs += "--offline" }
 
 $BrainProc = Start-Process -FilePath $PythonExe -ArgumentList $BrainArgs -WorkingDirectory $BrainDir -PassThru
 Write-Host "[AI-BRAIN] Started (PID=$($BrainProc.Id)) on ws://127.0.0.1:8765" -ForegroundColor Green
+
+# 1b. Optional Android Phone Link Bridge (Bluetooth-first / Cable-fallback; off by default to save RAM)
+if ($WithPhoneBridge) {
+    $BridgeScript = Join-Path $AndroidBridgeDir "pc_ws_bridge.py"
+    if (Test-Path $BridgeScript) {
+        $PhoneProc = Start-Process -FilePath $PythonExe -ArgumentList @($BridgeScript, "--enable-phone-link") -WorkingDirectory $AndroidBridgeDir -PassThru
+        Write-Host "[PHONE-LINK] Started (PID=$($PhoneProc.Id)) on ws://127.0.0.1:9455" -ForegroundColor Green
+    } else {
+        Write-Host "[PHONE-LINK] Bridge script not found at $BridgeScript" -ForegroundColor Yellow
+    }
+}
 
 # 2. Start Tauri 2 Desktop App (which hosts the localhost-only 127.0.0.1:9420 bridge)
 $TauriExe = Join-Path $DesktopDir "src-tauri\target\release\speakoflow.exe"

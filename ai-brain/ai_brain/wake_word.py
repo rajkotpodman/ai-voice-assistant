@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import array
 import io
+import json
 import math
 import wave
 from datetime import datetime
@@ -10,12 +11,13 @@ from typing import Any, Dict, Literal, Optional, Tuple
 
 WhisperMode = Literal["auto", "on", "off"]
 
-WAKE_WORD_DEFAULT_MODEL = "HEY_jIGNESH"
+WAKE_WORD_DEFAULT_MODEL = "hey_jarvis"
 WAKE_WORD_DEFAULT_THRESHOLD = 0.55
 WHISPER_MODE_DEFAULT: WhisperMode = "auto"
 WHISPER_VOLUME_DEFAULT = 0.35
 WHISPER_START_HOUR = 0   # 00:00 local time
 WHISPER_END_HOUR = 6     # 06:00 local time
+VOICE_PREFS_FILENAME = "voice_prefs.json"
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -45,6 +47,156 @@ def normalize_whisper_mode(value: str) -> WhisperMode:
     if cleaned in ("on", "off", "auto"):
         return cleaned  # type: ignore[return-value]
     return WHISPER_MODE_DEFAULT
+
+
+def _coerce_bool(value: Any, fallback: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in ("1", "true", "yes", "on"):
+            return True
+        if cleaned in ("0", "false", "no", "off"):
+            return False
+    return fallback
+
+
+def normalize_wake_word_model(value: Any, fallback: str = WAKE_WORD_DEFAULT_MODEL) -> str:
+    cleaned = str(value or "").strip()[:120]
+    if cleaned:
+        return cleaned
+    return (fallback or "").strip()[:120] or WAKE_WORD_DEFAULT_MODEL
+
+
+PHONE_MODES = ("bluetooth", "cable", "ask")
+
+
+def normalize_phone_mode(value: Any, fallback: str = "bluetooth") -> str:
+    cleaned = str(value or "").strip().lower()
+    if cleaned in PHONE_MODES:
+        return cleaned
+    return fallback if fallback in PHONE_MODES else "bluetooth"
+
+
+def clamp_answer_delay(value: Any, default: int = 2) -> int:
+    try:
+        num = int(round(float(value)))
+    except (TypeError, ValueError):
+        return default
+    return max(0, min(15, num))
+
+
+def normalize_voice_prefs(
+    raw: Optional[Dict[str, Any]] = None,
+    defaults: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Normalize voice & Phone Link prefs using the camelCase schema shared with server.ts (logs/voice_prefs.json).
+
+    Also accepts snake_case keys when loading existing configs.
+    """
+    base = defaults if isinstance(defaults, dict) else {}
+    src = raw if isinstance(raw, dict) else {}
+
+    default_enabled = _coerce_bool(
+        base.get("wakeWordEnabled", base.get("wake_word_enabled")), True
+    )
+    default_model = normalize_wake_word_model(
+        base.get("wakeWordModel", base.get("wake_word_model")),
+        WAKE_WORD_DEFAULT_MODEL,
+    )
+    default_threshold = clamp_threshold(
+        base.get("wakeWordThreshold", base.get("wake_word_threshold", WAKE_WORD_DEFAULT_THRESHOLD))
+    )
+    default_mode = normalize_whisper_mode(
+        str(base.get("whisperMode", base.get("whisper_mode", WHISPER_MODE_DEFAULT)))
+    )
+    default_volume = clamp_volume(
+        base.get("whisperVolume", base.get("whisper_volume", WHISPER_VOLUME_DEFAULT))
+    )
+    default_auto_connect_phone = _coerce_bool(
+        base.get("autoConnectPhone", base.get("auto_connect_phone")), True
+    )
+    default_phone_mode = normalize_phone_mode(
+        base.get("preferredPhoneMode", base.get("preferred_phone_mode", "bluetooth"))
+    )
+    default_answer_delay = clamp_answer_delay(
+        base.get("autoAnswerDelaySec", base.get("auto_answer_delay_sec", 2))
+    )
+    default_use_scrcpy = _coerce_bool(
+        base.get("useScrcpy", base.get("use_scrcpy")), False
+    )
+
+    raw_enabled = src.get("wakeWordEnabled", src.get("wake_word_enabled"))
+    raw_model = src.get("wakeWordModel", src.get("wake_word_model"))
+    raw_threshold = src.get("wakeWordThreshold", src.get("wake_word_threshold"))
+    raw_mode = src.get("whisperMode", src.get("whisper_mode"))
+    raw_volume = src.get("whisperVolume", src.get("whisper_volume"))
+    raw_auto_connect = src.get("autoConnectPhone", src.get("auto_connect_phone"))
+    raw_phone_mode = src.get("preferredPhoneMode", src.get("preferred_phone_mode"))
+    raw_answer_delay = src.get("autoAnswerDelaySec", src.get("auto_answer_delay_sec"))
+    raw_use_scrcpy = src.get("useScrcpy", src.get("use_scrcpy"))
+
+    return {
+        "wakeWordEnabled": _coerce_bool(raw_enabled, default_enabled) if raw_enabled is not None else default_enabled,
+        "wakeWordModel": normalize_wake_word_model(raw_model, default_model) if raw_model is not None else default_model,
+        "wakeWordThreshold": round(
+            clamp_threshold(raw_threshold) if raw_threshold is not None else default_threshold, 2
+        ),
+        "whisperMode": normalize_whisper_mode(str(raw_mode)) if raw_mode is not None else default_mode,
+        "whisperVolume": round(
+            clamp_volume(raw_volume) if raw_volume is not None else default_volume, 2
+        ),
+        "autoConnectPhone": (
+            _coerce_bool(raw_auto_connect, default_auto_connect_phone)
+            if raw_auto_connect is not None
+            else default_auto_connect_phone
+        ),
+        "preferredPhoneMode": (
+            normalize_phone_mode(raw_phone_mode, default_phone_mode)
+            if raw_phone_mode is not None
+            else default_phone_mode
+        ),
+        "autoAnswerDelaySec": (
+            clamp_answer_delay(raw_answer_delay, default_answer_delay)
+            if raw_answer_delay is not None
+            else default_answer_delay
+        ),
+        "useScrcpy": (
+            _coerce_bool(raw_use_scrcpy, default_use_scrcpy)
+            if raw_use_scrcpy is not None
+            else default_use_scrcpy
+        ),
+    }
+
+
+def load_voice_prefs(
+    logs_dir: Path,
+    defaults: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Load persisted HUD voice toggles from logs/voice_prefs.json with safe fallback."""
+    path = Path(logs_dir) / VOICE_PREFS_FILENAME
+    try:
+        if path.is_file():
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                return normalize_voice_prefs(parsed, defaults=defaults)
+    except Exception:
+        pass
+    return normalize_voice_prefs(None, defaults=defaults)
+
+
+def save_voice_prefs(logs_dir: Path, prefs: Dict[str, Any]) -> Dict[str, Any]:
+    """Atomically persist HUD voice toggles to logs/voice_prefs.json."""
+    normalized = normalize_voice_prefs(prefs)
+    target_dir = Path(logs_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_path = target_dir / VOICE_PREFS_FILENAME
+    tmp_path = target_dir / f".{VOICE_PREFS_FILENAME}.tmp"
+    tmp_path.write_text(json.dumps(normalized, indent=2) + "\n", encoding="utf-8")
+    tmp_path.replace(target_path)
+    return normalized
 
 
 def is_whisper_active(mode: str, now: Optional[datetime] = None) -> bool:

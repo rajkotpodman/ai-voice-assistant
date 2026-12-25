@@ -66,9 +66,9 @@ Install the optional lightweight CPU packages inside your Python venv:
 
 ### Drop In a Custom Wake Word File
 1. Place your custom ONNX wake word file (e.g., `hey_buddy.onnx`) inside `models/` (all `*.onnx` files are already gitignored).
-2. Set the environment variable before launching (default pretrained/model: `HEY_jIGNESH`, threshold: `0.55`):
+2. The default built-in `openwakeword` model is `hey_jarvis` (works out of the box with no extra `.onnx` file). To override it later with a custom file such as `models/hey_jignesh.onnx`, set:
    ```powershell
-   $env:WAKE_WORD_MODEL="models/hey_buddy.onnx"
+   $env:WAKE_WORD_MODEL="models/hey_jignesh.onnx"
    $env:WAKE_WORD_THRESHOLD="0.55"
    ```
 3. When `--voice-loop` runs, the assistant stays silent and sends **no audio to Groq Whisper** until the wake word triggers. Silero VAD then detects exact speech start and stop (ignoring fans, typing, and short noise bursts).

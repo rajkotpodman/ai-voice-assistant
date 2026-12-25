@@ -29,6 +29,7 @@ export default defineConfig(async () => ({
         reminder: resolve(__dirname, "src/reminder/index.html"),
         meeting: resolve(__dirname, "src/meeting/index.html"),
         hud: resolve(__dirname, "hud.html"),
+        avatar: resolve(__dirname, "avatar.html"),
       },
     },
   },

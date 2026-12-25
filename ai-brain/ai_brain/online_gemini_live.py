@@ -6,7 +6,7 @@ from typing import Any, Callable, Dict, Optional
 
 import httpx
 
-from ai_brain.config import GROQ_MODELS, BrainConfig
+from ai_brain.config import GROQ_MODELS, GROQ_VISION_MODELS, BrainConfig
 from ai_brain.tool_bridge import TOOL_DECLARATIONS, PCActionBridge
 
 SYSTEM_INSTRUCTION = (
@@ -15,6 +15,8 @@ SYSTEM_INSTRUCTION = (
     "depending on what the user speaks. "
     "You receive active window UIA snapshots and relevant local memory. "
     "When Chrome, Edge, Firefox, or Brave is active, prefer read_browser_dom (use_dom=True) over raw pixels. "
+    "Call capture_screen (max 960x540) ONLY when UIA text/DOM is not enough to inspect visual or canvas apps "
+    "(e.g., Paint, MP3/audio editors, video editors, Blender, Word/Excel visual layouts). "
     "Prefer L0-L3 semantic tools and saved voice skills (run_skill_*, run_saved_skill) over raw_click. "
     "If any tool returns USER_CONTROL, STOP immediately and tell the user you handed control back. "
     "If a browser DOM snapshot reports a CAPTCHA/OTP/login handoff, pause and politely ask the user to complete it. "
@@ -161,6 +163,7 @@ class GroqBackupAgent:
         messages: list[Dict[str, Any]],
         allow_tools: bool = True,
         extra_tools: Optional[list[Dict[str, Any]]] = None,
+        require_vision: bool = False,
     ) -> Dict[str, Any]:
         if not self.config.groq_api_key:
             raise RuntimeError("GROQ_API_KEY is not configured.")
@@ -173,8 +176,13 @@ class GroqBackupAgent:
         all_decls = list(TOOL_DECLARATIONS) + list(extra_tools or [])
         tools = [{"type": "function", "function": t} for t in all_decls]
 
+        if require_vision:
+            candidates = tuple(getattr(self.config, "groq_vision_models", ()) or GROQ_VISION_MODELS)
+        else:
+            candidates = tuple(self.config.groq_models or GROQ_MODELS)
+
         last_exc: Optional[Exception] = None
-        for model_name in self.config.groq_models or GROQ_MODELS:
+        for model_name in candidates:
             try:
                 body: Dict[str, Any] = {
                     "model": model_name,
@@ -189,12 +197,27 @@ class GroqBackupAgent:
                     resp = client.post(url, headers=headers, json=body)
                     if resp.status_code in (400, 404):
                         last_exc = RuntimeError(f"Groq model {model_name} returned {resp.status_code}: {resp.text[:240]}")
+                        # If a vision model rejects combined tools + image_url, retry once without tools.
+                        if require_vision and allow_tools and resp.status_code == 400:
+                            retry_body = {k: v for k, v in body.items() if k not in ("tools", "tool_choice")}
+                            retry_resp = client.post(url, headers=headers, json=retry_body)
+                            if retry_resp.is_success:
+                                data = retry_resp.json()
+                                choice = data["choices"][0]["message"]
+                                return {
+                                    "model": model_name,
+                                    "vision_used": True,
+                                    "content": choice.get("content") or "",
+                                    "tool_calls": choice.get("tool_calls") or [],
+                                    "raw_message": choice,
+                                }
                         continue
                     resp.raise_for_status()
                     data = resp.json()
                 choice = data["choices"][0]["message"]
                 return {
                     "model": model_name,
+                    "vision_used": require_vision,
                     "content": choice.get("content") or "",
                     "tool_calls": choice.get("tool_calls") or [],
                     "raw_message": choice,

@@ -23,6 +23,21 @@
         "transparent": true,
         "alwaysOnTop": true,
         "skipTaskbar": false
+      },
+      {
+        "label": "avatar",
+        "title": "AI Avatar Overlay",
+        "url": "avatar.html",
+        "width": 280,
+        "height": 480,
+        "minWidth": 160,
+        "minHeight": 274,
+        "resizable": true,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false
       }
     ],
     "security": {
