@@ -93,6 +93,92 @@ function normalizeV1Base(baseUrl: string): string {
   return trimmed.endsWith("/v1") ? trimmed : `${trimmed}/v1`;
 }
 
+const CUSTOM_AI_PATH = path.join(__dirname, "logs", "custom_ai_providers.json");
+
+type AiStageKey = "chat" | "stt" | "tts";
+
+interface CustomStageConfig {
+  enabled: boolean;
+  preset: string;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  voice?: string;
+}
+
+interface CustomAiProvidersConfig {
+  chat: CustomStageConfig;
+  stt: CustomStageConfig;
+  tts: CustomStageConfig;
+}
+
+function defaultCustomAiConfig(): CustomAiProvidersConfig {
+  return {
+    chat: {
+      enabled: Boolean(process.env.CUSTOM_CHAT_BASE_URL),
+      preset: "custom",
+      baseUrl: (process.env.CUSTOM_CHAT_BASE_URL ?? "").trim(),
+      apiKey: (process.env.CUSTOM_CHAT_API_KEY ?? "").trim(),
+      model: (process.env.CUSTOM_CHAT_MODEL ?? "").trim(),
+    },
+    stt: {
+      enabled: Boolean(process.env.CUSTOM_STT_BASE_URL),
+      preset: "custom",
+      baseUrl: (process.env.CUSTOM_STT_BASE_URL ?? "").trim(),
+      apiKey: (process.env.CUSTOM_STT_API_KEY ?? "").trim(),
+      model: (process.env.CUSTOM_STT_MODEL ?? "whisper-1").trim(),
+    },
+    tts: {
+      enabled: Boolean(process.env.CUSTOM_TTS_BASE_URL),
+      preset: "custom",
+      baseUrl: (process.env.CUSTOM_TTS_BASE_URL ?? "").trim(),
+      apiKey: (process.env.CUSTOM_TTS_API_KEY ?? "").trim(),
+      model: (process.env.CUSTOM_TTS_MODEL ?? "tts-1").trim(),
+      voice: (process.env.CUSTOM_TTS_VOICE ?? DEFAULT_KOKORO_VOICE).trim(),
+    },
+  };
+}
+
+function loadCustomAiConfig(): CustomAiProvidersConfig {
+  const defaults = defaultCustomAiConfig();
+  try {
+    if (!fs.existsSync(CUSTOM_AI_PATH)) return defaults;
+    const raw = JSON.parse(fs.readFileSync(CUSTOM_AI_PATH, "utf8")) as Partial<CustomAiProvidersConfig>;
+    const mergeStage = (def: CustomStageConfig, inc?: Partial<CustomStageConfig>): CustomStageConfig => ({
+      enabled: typeof inc?.enabled === "boolean" ? inc.enabled : def.enabled,
+      preset: typeof inc?.preset === "string" && inc.preset.trim() ? inc.preset.trim().slice(0, 40) : def.preset,
+      baseUrl: typeof inc?.baseUrl === "string" ? inc.baseUrl.trim().slice(0, 300) : def.baseUrl,
+      apiKey: typeof inc?.apiKey === "string" ? inc.apiKey.trim().slice(0, 500) : def.apiKey,
+      model: typeof inc?.model === "string" ? inc.model.trim().slice(0, 160) : def.model,
+      voice: typeof inc?.voice === "string" ? inc.voice.trim().slice(0, 80) : def.voice,
+    });
+    return {
+      chat: mergeStage(defaults.chat, raw.chat),
+      stt: mergeStage(defaults.stt, raw.stt),
+      tts: mergeStage(defaults.tts, raw.tts),
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function sanitizeCustomAiForClient(cfg: CustomAiProvidersConfig) {
+  const mask = (s: CustomStageConfig) => ({
+    enabled: s.enabled,
+    preset: s.preset,
+    baseUrl: s.baseUrl,
+    hasApiKey: s.apiKey.length > 0,
+    apiKeyPreview: s.apiKey.length > 8 ? `${s.apiKey.slice(0, 4)}...${s.apiKey.slice(-4)}` : s.apiKey.length > 0 ? "****" : "",
+    model: s.model,
+    voice: s.voice ?? "",
+  });
+  return {
+    chat: mask(cfg.chat),
+    stt: mask(cfg.stt),
+    tts: mask(cfg.tts),
+  };
+}
+
 function getRuntimeConfig() {
   const groqApiKey = (process.env.GROQ_API_KEY ?? "").trim();
   return {
@@ -349,6 +435,83 @@ app.post(
       ...computeWhisperProfile(next),
       firecrawlConfigured: cfg.firecrawlApiKey.length > 0,
     });
+  },
+);
+
+// Custom AI Providers for Every Stage (Chat/Brain, STT, TTS) — stored locally in gitignored logs/
+app.get("/api/custom-ai/config", (_req: Request, res: Response) => {
+  res.json(sanitizeCustomAiForClient(loadCustomAiConfig()));
+});
+
+app.post(
+  "/api/custom-ai/config",
+  express.json({ limit: "64kb" }),
+  (req: Request, res: Response) => {
+    const current = loadCustomAiConfig();
+    const body = (req.body ?? {}) as Record<string, Partial<CustomStageConfig> & { clearApiKey?: boolean }>;
+    const stages: AiStageKey[] = ["chat", "stt", "tts"];
+    const next: CustomAiProvidersConfig = { ...current };
+    for (const st of stages) {
+      const inc = body[st];
+      if (!inc || typeof inc !== "object") continue;
+      const prev = current[st];
+      const newKey = inc.clearApiKey
+        ? ""
+        : typeof inc.apiKey === "string" && inc.apiKey.trim().length > 0
+          ? inc.apiKey.trim().slice(0, 500)
+          : prev.apiKey;
+      next[st] = {
+        enabled: typeof inc.enabled === "boolean" ? inc.enabled : prev.enabled,
+        preset: typeof inc.preset === "string" && inc.preset.trim() ? inc.preset.trim().slice(0, 40) : prev.preset,
+        baseUrl: typeof inc.baseUrl === "string" ? inc.baseUrl.trim().slice(0, 300) : prev.baseUrl,
+        apiKey: newKey,
+        model: typeof inc.model === "string" ? inc.model.trim().slice(0, 160) : prev.model,
+        voice: typeof inc.voice === "string" ? inc.voice.trim().slice(0, 80) : prev.voice,
+      };
+    }
+    try {
+      fs.mkdirSync(path.dirname(CUSTOM_AI_PATH), { recursive: true });
+      fs.writeFileSync(CUSTOM_AI_PATH, JSON.stringify(next, null, 2), "utf8");
+      res.json({ ok: true, config: sanitizeCustomAiForClient(next) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : "Failed to save custom AI config." });
+    }
+  },
+);
+
+app.post(
+  "/api/custom-ai/models",
+  express.json({ limit: "32kb" }),
+  async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as { stage?: AiStageKey; baseUrl?: string; apiKey?: string };
+    const saved = loadCustomAiConfig();
+    const stage: AiStageKey = body.stage === "stt" || body.stage === "tts" ? body.stage : "chat";
+    const baseUrl = (body.baseUrl ?? saved[stage].baseUrl ?? "").trim();
+    const apiKey = (body.apiKey ?? "").trim() || saved[stage].apiKey;
+    if (!baseUrl) {
+      res.status(400).json({ error: "Enter a Base URL first (e.g. http://127.0.0.1:11434/v1 or https://api.openai.com/v1)." });
+      return;
+    }
+    try {
+      const headers: Record<string, string> = {};
+      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+      const upstream = await fetch(`${normalizeV1Base(baseUrl)}/models`, {
+        method: "GET",
+        headers,
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!upstream.ok) {
+        res.status(502).json({ error: `Provider returned HTTP ${upstream.status}` });
+        return;
+      }
+      const data = (await upstream.json()) as { data?: Array<{ id?: string }>; models?: Array<{ id?: string; name?: string }> };
+      const ids = (data.data ?? data.models ?? [])
+        .map((m) => (m.id ?? m.name ?? "").trim())
+        .filter((id) => id.length > 0);
+      res.json({ ok: true, models: Array.from(new Set(ids)).sort() });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : "Could not reach provider /models endpoint." });
+    }
   },
 );
 
@@ -1247,10 +1410,13 @@ app.post(
       return;
     }
 
-    if (!cfg.groqApiKey) {
+    const customAi = loadCustomAiConfig();
+    const customChatReady = customAi.chat.enabled && customAi.chat.baseUrl.length > 0 && customAi.chat.model.length > 0;
+
+    if (!cfg.groqApiKey && !customChatReady) {
       res.status(503).json({
         error:
-          "GROQ_API_KEY is not configured in server secrets. Add GROQ_API_KEY to enable online Groq replies.",
+          "Neither GROQ_API_KEY nor a Custom Chat AI provider is configured. Add GROQ_API_KEY or enable a Custom AI provider.",
         code: "missing_api_key",
       });
       return;
@@ -1268,37 +1434,66 @@ app.post(
       { role: "user", content: prompt },
     ];
 
-    let lastError = "Groq request failed.";
+    let lastError = "Chat request failed.";
     let lastStatus = 502;
     const toolsUsed: string[] = [];
 
-    for (let i = 0; i < GROQ_CHAT_MODELS.length; i += 1) {
-      const model = GROQ_CHAT_MODELS[i];
+    type ChatCandidate = {
+      label: string;
+      endpoint: string;
+      apiKey: string;
+      model: string;
+      isFallback: boolean;
+    };
+    const candidates: ChatCandidate[] = [];
+    if (customChatReady) {
+      candidates.push({
+        label: "Custom AI",
+        endpoint: `${normalizeV1Base(customAi.chat.baseUrl)}/chat/completions`,
+        apiKey: customAi.chat.apiKey,
+        model: customAi.chat.model,
+        isFallback: false,
+      });
+    }
+    if (cfg.groqApiKey) {
+      for (let gi = 0; gi < GROQ_CHAT_MODELS.length; gi += 1) {
+        candidates.push({
+          label: "Groq",
+          endpoint: "https://api.groq.com/openai/v1/chat/completions",
+          apiKey: cfg.groqApiKey,
+          model: GROQ_CHAT_MODELS[gi],
+          isFallback: customChatReady || gi > 0,
+        });
+      }
+    }
+
+    for (const cand of candidates) {
+      const model = cand.model;
       const workingMessages = [...messages];
       try {
         let finalReply = "";
         let finalModel = model;
 
         for (let round = 0; round < 8; round += 1) {
-          const upstream = await fetch(
-            "https://api.groq.com/openai/v1/chat/completions",
-            {
-              method: "POST",
-              headers: {
-                Authorization: `Bearer ${cfg.groqApiKey}`,
-                "Content-Type": "application/json",
-              },
-              body: JSON.stringify({
-                model,
-                messages: workingMessages,
-                tools: PC_ASSISTANT_TOOLS,
-                tool_choice: "auto",
-                temperature: 0.3,
-                max_tokens: 1024,
-              }),
-              signal: AbortSignal.timeout(25000),
-            },
-          );
+          const headers: Record<string, string> = {
+            "Content-Type": "application/json",
+          };
+          if (cand.apiKey) {
+            headers.Authorization = `Bearer ${cand.apiKey}`;
+          }
+          const upstream = await fetch(cand.endpoint, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              model,
+              messages: workingMessages,
+              tools: PC_ASSISTANT_TOOLS,
+              tool_choice: "auto",
+              temperature: 0.3,
+              max_tokens: 1024,
+            }),
+            signal: AbortSignal.timeout(30000),
+          });
 
           if (!upstream.ok) {
             lastStatus = upstream.status === 401 ? 401 : 502;
@@ -1365,22 +1560,22 @@ app.post(
         }
 
         if (!finalReply) {
-          if (lastStatus === 401) break;
+          if (lastStatus === 401 && candidates.length === 1) break;
           continue;
         }
 
         res.json({
           reply: finalReply,
           model: finalModel,
-          fallbackUsed: i > 0,
+          fallbackUsed: cand.isFallback,
           toolsUsed,
         });
         return;
       } catch (err) {
         lastError =
           err instanceof Error
-            ? `Groq (${model}) error: ${err.message}`
-            : `Groq (${model}) request failed.`;
+            ? `${cand.label} (${model}) error: ${err.message}`
+            : `${cand.label} (${model}) request failed.`;
       }
     }
 
@@ -1417,11 +1612,13 @@ app.post(
   }),
   async (req: Request, res: Response) => {
     const cfg = getRuntimeConfig();
+    const customAi = loadCustomAiConfig();
+    const useCustomStt = customAi.stt.enabled && customAi.stt.baseUrl.length > 0;
 
-    if (!cfg.groqApiKey) {
+    if (!cfg.groqApiKey && !useCustomStt) {
       res.status(503).json({
         error:
-          "GROQ_API_KEY is not configured in server secrets. Add GROQ_API_KEY to transcribe audio with Groq Whisper.",
+          "Neither GROQ_API_KEY nor a Custom STT AI provider is configured.",
         code: "missing_api_key",
       });
       return;
@@ -1448,63 +1645,74 @@ app.post(
       : "audio/webm";
     const ext = extensionForMime(safeMime);
 
-    const form = new FormData();
-    const audioBlob = new Blob([audioBuffer], { type: safeMime });
-    form.append("file", audioBlob, `recording.${ext}`);
-    form.append("model", cfg.whisperModel);
-    if (
-      typeof req.query.language === "string" &&
-      /^[a-z]{2,3}$/i.test(req.query.language.trim())
-    ) {
-      form.append("language", req.query.language.trim().toLowerCase());
-    }
+    const sttEndpoint = useCustomStt
+      ? `${normalizeV1Base(customAi.stt.baseUrl)}/audio/transcriptions`
+      : "https://api.groq.com/openai/v1/audio/transcriptions";
+    const sttModels = useCustomStt
+      ? [customAi.stt.model || "whisper-1"]
+      : Array.from(new Set([cfg.whisperModel, "whisper-large-v3"]));
+    const sttApiKey = useCustomStt ? customAi.stt.apiKey : cfg.groqApiKey;
 
-    try {
-      const upstream = await fetch(
-        "https://api.groq.com/openai/v1/audio/transcriptions",
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${cfg.groqApiKey}`,
-          },
-          body: form,
-          signal: AbortSignal.timeout(30000),
-        },
-      );
-
-      if (!upstream.ok) {
-        let detail = `HTTP ${upstream.status}`;
-        try {
-          const errJson = (await upstream.json()) as {
-            error?: { message?: string };
-          };
-          if (errJson?.error?.message) {
-            detail = errJson.error.message;
-          }
-        } catch {
-          // Keep HTTP status detail.
-        }
-        res.status(upstream.status === 401 ? 401 : 502).json({
-          error: `Groq Whisper (${cfg.whisperModel}) failed: ${detail}`,
-          code: "whisper_error",
-        });
-        return;
+    let lastSttError = "Transcription request failed.";
+    let lastSttStatus = 502;
+    for (const sttModel of sttModels) {
+      const form = new FormData();
+      const audioBlob = new Blob([audioBuffer], { type: safeMime });
+      form.append("file", audioBlob, `recording.${ext}`);
+      form.append("model", sttModel);
+      if (
+        typeof req.query.language === "string" &&
+        /^[a-z]{2,3}$/i.test(req.query.language.trim())
+      ) {
+        form.append("language", req.query.language.trim().toLowerCase());
       }
 
-      const data = (await upstream.json()) as { text?: string };
-      res.json({
-        text: (data.text ?? "").trim(),
-        model: cfg.whisperModel,
-      });
-    } catch (err) {
-      res.status(502).json({
-        error:
+      try {
+        const headers: Record<string, string> = {};
+        if (sttApiKey) headers.Authorization = `Bearer ${sttApiKey}`;
+        const upstream = await fetch(sttEndpoint, {
+          method: "POST",
+          headers,
+          body: form,
+          signal: AbortSignal.timeout(30000),
+        });
+
+        if (!upstream.ok) {
+          lastSttStatus = upstream.status === 401 ? 401 : 502;
+          let detail = `HTTP ${upstream.status}`;
+          try {
+            const errJson = (await upstream.json()) as {
+              error?: { message?: string };
+            };
+            if (errJson?.error?.message) {
+              detail = errJson.error.message;
+            }
+          } catch {
+            // Keep HTTP status detail.
+          }
+          lastSttError = `${useCustomStt ? "Custom STT" : "Groq Whisper"} (${sttModel}) failed: ${detail}`;
+          if (upstream.status === 401) break;
+          continue;
+        }
+
+        const data = (await upstream.json()) as { text?: string };
+        res.json({
+          text: (data.text ?? "").trim(),
+          model: sttModel,
+        });
+        return;
+      } catch (err) {
+        lastSttError =
           err instanceof Error
             ? `Transcription error: ${err.message}`
-            : "Transcription request failed.",
-        code: "whisper_error",
-      });
+            : "Transcription request failed.";
+      }
     }
+
+    res.status(lastSttStatus).json({
+      error: lastSttError,
+      code: "whisper_error",
+    });
   },
 );
 
@@ -1528,22 +1736,30 @@ app.post(
       return;
     }
 
+    const customAi = loadCustomAiConfig();
+    const useCustomTts = customAi.tts.enabled && customAi.tts.baseUrl.length > 0;
     const voiceProfile = computeWhisperProfile(loadVoicePrefs());
-    const endpoint = `${normalizeV1Base(cfg.kokoroBaseUrl)}/audio/speech`;
+    const endpoint = useCustomTts
+      ? `${normalizeV1Base(customAi.tts.baseUrl)}/audio/speech`
+      : `${normalizeV1Base(cfg.kokoroBaseUrl)}/audio/speech`;
+    const ttsModel = useCustomTts ? customAi.tts.model || "tts-1" : "kokoro";
+    const ttsVoice = useCustomTts && customAi.tts.voice ? customAi.tts.voice : voice;
+    const ttsHeaders: Record<string, string> = { "Content-Type": "application/json" };
+    if (useCustomTts && customAi.tts.apiKey) {
+      ttsHeaders.Authorization = `Bearer ${customAi.tts.apiKey}`;
+    }
     try {
       const upstream = await fetch(endpoint, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
+        headers: ttsHeaders,
         body: JSON.stringify({
-          model: "kokoro",
+          model: ttsModel,
           input: text.slice(0, 2000),
-          voice,
+          voice: ttsVoice,
           speed: voiceProfile.kokoroSpeed,
           response_format: "mp3",
         }),
-        signal: AbortSignal.timeout(2500),
+        signal: AbortSignal.timeout(useCustomTts ? 10000 : 2500),
       });
 
       if (!upstream.ok) {

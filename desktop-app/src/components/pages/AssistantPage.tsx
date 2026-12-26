@@ -20,6 +20,7 @@ import {
   CharactersSettings,
 } from "@/components/settings/assistant/CharactersSettings";
 import { LlmModelPicker, VoicePicker } from "@/components/shell/ModelPicker";
+import { CustomAiProvidersCard } from "./CustomAiProvidersCard";
 import {
   MemoryRow,
   ProfilesRow,
@@ -297,8 +298,8 @@ export const AssistantPage: React.FC = () => {
           bargeInTimerRef.current = window.setInterval(() => {
             if (!active) return;
             elapsedMs += 100;
-            // Brief grace period so speaker startup doesn't false-trigger
-            if (elapsedMs < 350) return;
+            // Grace period so initial speaker output doesn't false-trigger
+            if (elapsedMs < 900) return;
             analyser.getByteTimeDomainData(buf);
             let sum = 0;
             for (let i = 0; i < buf.length; i++) {
@@ -306,9 +307,9 @@ export const AssistantPage: React.FC = () => {
               sum += v * v;
             }
             const rms = Math.sqrt(sum / buf.length);
-            if (rms > 0.032) {
+            if (rms > 0.09) {
               speechFrames += 1;
-              if (speechFrames >= 3) {
+              if (speechFrames >= 5) {
                 active = false;
                 stopBargeInMonitor();
                 onInterrupt();
@@ -1523,6 +1524,8 @@ export const AssistantPage: React.FC = () => {
               </div>
             </SettingContainer>
           </SettingsGroup>
+
+          <CustomAiProvidersCard />
 
           <section className="mt-10 space-y-8">
             <SettingsGroup title={t("assistantPage.features.title")}>

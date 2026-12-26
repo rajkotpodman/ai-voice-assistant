@@ -766,7 +766,7 @@ Section Install
     !insertmacro NSIS_HOOK_PREINSTALL
   !endif
 
-  !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  ExecWait 'cmd /c taskkill /F /IM "${MAINBINARYNAME}.exe" >nul 2>&1'
 
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
@@ -918,7 +918,7 @@ Section Uninstall
     !insertmacro NSIS_HOOK_PREUNINSTALL
   !endif
 
-  !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  ExecWait 'cmd /c taskkill /F /IM "${MAINBINARYNAME}.exe" >nul 2>&1'
 
   ; Delete the app directory and its content from disk
   ; Copy main executable
