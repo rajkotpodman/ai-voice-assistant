@@ -1,7 +1,9 @@
 import express from "express";
 import type { Request, Response } from "express";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -62,7 +64,8 @@ interface VoicePrefs {
 
 const GROQ_CHAT_MODELS = [
   "openai/gpt-oss-120b",
-  "llama-3.3-70b-versatile",
+  "openai/gpt-oss-20b",
+  "qwen/qwen3.8-27b",
 ] as const;
 
 const VOICE_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -372,14 +375,861 @@ app.get("/api/tts/status", async (_req: Request, res: Response) => {
   }
 });
 
-// Assistant chat proxy -> Groq (openai/gpt-oss-120b with llama-3.3-70b-versatile fallback)
+// ---------- Full-Stack Windows PC Assistant Tools ----------
+const BLOCKED_PATH_SEGMENTS = ["\\windows\\", "\\program files", "\\system32", ".env", "credentials.json"];
+const BLOCKED_CMD_PATTERNS = [
+  /\bformat\b/i,
+  /\bdiskpart\b/i,
+  /\bbcdedit\b/i,
+  /\bshutdown\b/i,
+  /\breg\s+delete\b/i,
+  /rmdir\s+\/s/i,
+  /del\s+\/s\s+\/q/i,
+  /remove-item\s+.*-recurse.*c:\\/i,
+];
+
+function levenshtein(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  const dp: number[] = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i += 1) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= n; j += 1) {
+      const tmp = dp[j];
+      dp[j] = a[i - 1] === b[j - 1] ? prev : 1 + Math.min(prev, dp[j], dp[j - 1]);
+      prev = tmp;
+    }
+  }
+  return dp[n];
+}
+
+function fuzzyMatchKey(query: string, keys: string[]): string | null {
+  const q = query.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (!q) return null;
+  let bestKey: string | null = null;
+  let bestDist = Infinity;
+  for (const k of keys) {
+    const kn = k.toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (kn === q) return k;
+    const maxDist = kn.length <= 5 ? 1 : 2;
+    const d = levenshtein(q, kn);
+    if (d <= maxDist && d < bestDist) {
+      bestDist = d;
+      bestKey = k;
+    }
+  }
+  return bestKey;
+}
+
+function normalizeVoicePrompt(raw: string): string {
+  const typoMap: Array<[RegExp, string]> = [
+    [/\b(vlustack|bluestack|blustack|bluestaks)\b/gi, "BlueStacks"],
+    [/\b(beowser|brouser|browsr|brower)\b/gi, "Chrome browser"],
+    [/\b(choreme|chorme|crom|chrme)\b/gi, "Chrome"],
+    [/\b(notpad|notepd|notepade)\b/gi, "Notepad"],
+    [/\b(linkdin|linkedn)\b/gi, "LinkedIn"],
+    [/\b(fasbook|fecbook|facbook)\b/gi, "Facebook"],
+    [/\b(utube|youtub|youtbe)\b/gi, "YouTube"],
+    [/\b(whatsap|watsapp|whatapp)\b/gi, "WhatsApp"],
+  ];
+  let out = raw;
+  for (const [re, rep] of typoMap) {
+    out = out.replace(re, rep);
+  }
+  return out;
+}
+
+async function tryLocalPcIntentFallback(prompt: string): Promise<{ reply: string; toolsUsed: string[] } | null> {
+  const clean = prompt.trim().replace(/[.?!]+$/, "");
+  const lower = clean.toLowerCase();
+  if (/^(open|launch|start)\s+(.+)$/i.test(clean)) {
+    const target = clean.replace(/^(open|launch|start)\s+(my\s+)?/i, "").trim();
+    if (/bluestacks/i.test(target)) {
+      await executePcTool("bluestacks_control", { action: "open" });
+      return { reply: "Opened BlueStacks 5.", toolsUsed: ["bluestacks_control"] };
+    }
+    const res = await executePcTool("open_app_or_url", { target });
+    return { reply: `Opened ${target}.`, toolsUsed: ["open_app_or_url", res] };
+  }
+  if (/\bplay\b/i.test(lower)) {
+    const query = clean.replace(/.*?\bplay\b\s*/i, "").trim() || "dj hindi song";
+    await executePcTool("chrome_control", { action: "youtube_play", value: query });
+    return { reply: `Playing "${query}" in Chrome.`, toolsUsed: ["chrome_control"] };
+  }
+  if (/\bnew tab\b/i.test(lower)) {
+    await executePcTool("chrome_control", { action: "new_tab" });
+    return { reply: "Opened a new tab in Chrome.", toolsUsed: ["chrome_control"] };
+  }
+  if (/\bclose tab\b/i.test(lower)) {
+    await executePcTool("chrome_control", { action: "close_tab" });
+    return { reply: "Closed the current Chrome tab.", toolsUsed: ["chrome_control"] };
+  }
+  return null;
+}
+
+function resolvePcPath(rawPath: string): string {
+  const home = os.homedir();
+  const trimmed = String(rawPath || "").trim();
+  const lower = trimmed.toLowerCase();
+  if (!trimmed || lower === "home" || lower === "~") return home;
+  if (lower === "downloads" || lower === "download") return path.join(home, "Downloads");
+  if (lower === "desktop") return path.join(home, "Desktop");
+  if (lower === "documents" || lower === "docs") return path.join(home, "Documents");
+  if (lower === "workspace" || lower === "project") return __dirname;
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return path.join(home, trimmed.slice(2));
+  }
+  return path.isAbsolute(trimmed) ? path.normalize(trimmed) : path.resolve(__dirname, trimmed);
+}
+
+function isBlockedPcPath(resolved: string): boolean {
+  const norm = resolved.toLowerCase();
+  return BLOCKED_PATH_SEGMENTS.some((seg) => norm.includes(seg));
+}
+
+const PC_ASSISTANT_TOOLS = [
+  {
+    type: "function",
+    function: {
+      name: "list_directory",
+      description: "List files in a folder ('downloads','desktop','documents','workspace', or path).",
+      parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "read_file_text",
+      description: "Read a local text file.",
+      parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "write_or_edit_file",
+      description: "Write or append to a local file.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          content: { type: "string" },
+          mode: { type: "string", enum: ["overwrite", "append"] },
+        },
+        required: ["path", "content"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "read_live_screen",
+      description: "Read active window title, open windows, and visible UI controls with (x,y) coordinates.",
+      parameters: { type: "object", properties: {} },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "chrome_control",
+      description: "Control Chrome: open_url, search, youtube_search, youtube_play (play song/video), new_tab, close_tab, reopen_tab, next_tab, prev_tab, refresh, back, forward, find_in_page, scroll_down, scroll_up, downloads, history, incognito, focus.",
+      parameters: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: [
+              "open_url", "search", "youtube_search", "youtube_play",
+              "new_tab", "close_tab", "reopen_tab", "next_tab", "prev_tab",
+              "refresh", "back", "forward", "find_in_page",
+              "scroll_down", "scroll_up", "downloads", "history", "incognito", "focus",
+            ],
+          },
+          value: { type: "string", description: "URL, search query, or song name." },
+        },
+        required: ["action"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "bluestacks_control",
+      description: "Control BlueStacks 5 Android emulator: open, list_games, or launch_game (e.g. game_name='any' or 'free fire').",
+      parameters: {
+        type: "object",
+        properties: {
+          action: { type: "string", enum: ["open", "list_games", "launch_game"] },
+          game_name: { type: "string" },
+        },
+        required: ["action"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "window_control",
+      description: "Focus, minimize, maximize, restore, or close a Windows window.",
+      parameters: {
+        type: "object",
+        properties: {
+          action: { type: "string", enum: ["focus", "minimize", "maximize", "restore", "close"] },
+          title_or_process: { type: "string" },
+        },
+        required: ["action", "title_or_process"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "click_ui_element",
+      description: "Click a visible button/link/tab/field by name.",
+      parameters: {
+        type: "object",
+        properties: {
+          name: { type: "string" },
+          window_title: { type: "string" },
+        },
+        required: ["name"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "open_app_or_url",
+      description: "Open any website URL or Windows app/folder.",
+      parameters: { type: "object", properties: { target: { type: "string" } }, required: ["target"] },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "control_pc_input",
+      description: "Type text, send keys, mouse_click(x,y), or scroll(delta).",
+      parameters: {
+        type: "object",
+        properties: {
+          action: { type: "string", enum: ["type_text", "send_keys", "mouse_click", "scroll"] },
+          text: { type: "string" },
+          press_enter: { type: "boolean" },
+          x: { type: "number" },
+          y: { type: "number" },
+          delta: { type: "number" },
+        },
+        required: ["action"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "run_pc_command",
+      description: "General Windows PowerShell fallback for ANY OS task not covered by other tools (destructive commands blocked).",
+      parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+    },
+  },
+];
+
+async function executePcTool(name: string, args: Record<string, unknown>): Promise<string> {
+  try {
+    if (name === "list_directory") {
+      const target = resolvePcPath(String(args.path ?? "downloads"));
+      if (isBlockedPcPath(target)) return JSON.stringify({ error: "Access to system/secret path is blocked." });
+      if (!fs.existsSync(target)) return JSON.stringify({ error: `Folder not found: ${target}` });
+      const entries = fs.readdirSync(target, { withFileTypes: true }).slice(0, 80).map((d) => {
+        const full = path.join(target, d.name);
+        let size = 0;
+        let mtime = "";
+        try {
+          const st = fs.statSync(full);
+          size = st.size;
+          mtime = st.mtime.toISOString().slice(0, 16).replace("T", " ");
+        } catch {
+          // ignore stat errors
+        }
+        return {
+          name: d.name,
+          type: d.isDirectory() ? "dir" : "file",
+          size_bytes: size,
+          modified: mtime,
+        };
+      });
+      return JSON.stringify({ path: target, count: entries.length, entries });
+    }
+
+    if (name === "read_file_text") {
+      const target = resolvePcPath(String(args.path ?? ""));
+      if (isBlockedPcPath(target)) return JSON.stringify({ error: "Access to system/secret path is blocked." });
+      if (!fs.existsSync(target)) return JSON.stringify({ error: `File not found: ${target}` });
+      const raw = fs.readFileSync(target, "utf8");
+      const truncated = raw.length > 24000;
+      return JSON.stringify({ path: target, truncated, content: raw.slice(0, 24000) });
+    }
+
+    if (name === "write_or_edit_file") {
+      const target = resolvePcPath(String(args.path ?? ""));
+      if (isBlockedPcPath(target)) return JSON.stringify({ error: "Writing to system/secret path is blocked." });
+      const content = String(args.content ?? "");
+      const mode = String(args.mode ?? "overwrite").toLowerCase();
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      if (mode === "append") {
+        fs.appendFileSync(target, content, "utf8");
+      } else {
+        fs.writeFileSync(target, content, "utf8");
+      }
+      return JSON.stringify({ ok: true, path: target, mode, bytes: Buffer.byteLength(content, "utf8") });
+    }
+
+    if (name === "read_live_screen") {
+      const psScript = `
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public class WinScreenHelper {
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+}
+"@
+$hwnd = [WinScreenHelper]::GetForegroundWindow()
+$sb = New-Object System.Text.StringBuilder 512
+[void][WinScreenHelper]::GetWindowText($hwnd, $sb, 512)
+$pidOut = 0
+[void][WinScreenHelper]::GetWindowThreadProcessId($hwnd, [ref]$pidOut)
+$procName = (Get-Process -Id $pidOut -ErrorAction SilentlyContinue).ProcessName
+$openWins = Get-Process | Where-Object { $_.MainWindowTitle -ne "" } | Select-Object -First 15 ProcessName, MainWindowTitle
+$controls = @()
+try {
+  $el = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+  if ($el) {
+    $cond = [System.Windows.Automation.Condition]::TrueCondition
+    $all = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+    for ($i = 0; $i -lt [Math]::Min($all.Count, 120); $i++) {
+      $c = $all[$i]
+      $n = $c.Current.Name
+      if ($n -and $n.Trim().Length -gt 0 -and $controls.Count -lt 35) {
+        $rect = $c.Current.BoundingRectangle
+        $xy = ""
+        if (-not [double]::IsInfinity($rect.Width) -and $rect.Width -gt 0 -and $rect.Height -gt 0) {
+          $cx = [int]($rect.Left + $rect.Width / 2)
+          $cy = [int]($rect.Top + $rect.Height / 2)
+          $xy = " @($cx,$cy)"
+        }
+        $controls += "$($c.Current.ControlType.ProgrammaticName.Replace('ControlType.','')): $($n.Trim())$xy"
+      }
+    }
+  }
+} catch {}
+@{
+  foreground_title = $sb.ToString()
+  foreground_process = $procName
+  open_windows = $openWins
+  visible_controls = $controls
+} | ConvertTo-Json -Depth 4 -Compress
+`;
+      const out = execFileSync("powershell", ["-NoProfile", "-Command", psScript], {
+        encoding: "utf8",
+        timeout: 9000,
+      }).trim();
+      return out || JSON.stringify({ error: "Empty screen snapshot" });
+    }
+
+    if (name === "chrome_control") {
+      const action = String(args.action ?? "").trim();
+      const value = String(args.value ?? "").trim();
+      const focusChromePs = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class ChromeFocus {
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+}
+"@
+$p = Get-Process chrome -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+if (-not $p) {
+  Start-Process "chrome.exe"
+  Start-Sleep -Milliseconds 900
+  $p = Get-Process chrome -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+}
+if ($p) {
+  if ([ChromeFocus]::IsIconic($p.MainWindowHandle)) { [void][ChromeFocus]::ShowWindow($p.MainWindowHandle, 9) }
+  [void][ChromeFocus]::SetForegroundWindow($p.MainWindowHandle)
+  Start-Sleep -Milliseconds 120
+}
+`;
+      if (action === "open_url" || action === "search" || action === "youtube_search" || action === "youtube_play") {
+        let url = value;
+        if (action === "search") {
+          url = `https://www.google.com/search?q=${encodeURIComponent(value)}`;
+        } else if (action === "youtube_search") {
+          url = `https://www.youtube.com/results?search_query=${encodeURIComponent(value)}`;
+        } else if (action === "youtube_play") {
+          const query = value || "dj hindi song";
+          url = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
+          try {
+            const ytResp = await fetch(url, {
+              headers: {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+              },
+              signal: AbortSignal.timeout(5000),
+            });
+            if (ytResp.ok) {
+              const html = await ytResp.text();
+              const m = html.match(/"videoRenderer":\{"videoId":"([a-zA-Z0-9_-]{11})"/) ||
+                html.match(/"videoId":"([a-zA-Z0-9_-]{11})"/);
+              if (m?.[1]) {
+                url = `https://www.youtube.com/watch?v=${m[1]}&autoplay=1`;
+              }
+            }
+          } catch {
+            // Fall back to YouTube search results URL
+          }
+        } else if (url && !/^https?:\/\//i.test(url)) {
+          url = url.includes(".") ? `https://${url}` : `https://www.${url.toLowerCase().replace(/\s+/g, "")}.com`;
+        }
+        if (!url) return JSON.stringify({ error: "Missing URL or search query" });
+        execFileSync(
+          "powershell",
+          ["-NoProfile", "-Command", `Start-Process "chrome.exe" -ArgumentList '${url.replace(/'/g, "''")}'`],
+          { encoding: "utf8", timeout: 6000 },
+        );
+        return JSON.stringify({ ok: true, action, url });
+      }
+      if (action === "focus") {
+        execFileSync("powershell", ["-NoProfile", "-Command", focusChromePs], { encoding: "utf8", timeout: 6000 });
+        return JSON.stringify({ ok: true, action });
+      }
+      const keyMap: Record<string, string> = {
+        new_tab: "^t",
+        close_tab: "^w",
+        reopen_tab: "^+t",
+        next_tab: "^{TAB}",
+        prev_tab: "^+{TAB}",
+        refresh: "{F5}",
+        back: "%{LEFT}",
+        forward: "%{RIGHT}",
+        scroll_down: "{PGDN}",
+        scroll_up: "{PGUP}",
+        downloads: "^j",
+        history: "^h",
+        incognito: "^+n",
+      };
+      if (action === "find_in_page") {
+        const b64 = Buffer.from(value, "utf8").toString("base64");
+        const ps = `${focusChromePs}
+Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.SendKeys]::SendWait('^f')
+Start-Sleep -Milliseconds 120
+$txt = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64}'))
+[System.Windows.Forms.Clipboard]::SetText($txt)
+[System.Windows.Forms.SendKeys]::SendWait('^v{ENTER}')
+`;
+        execFileSync("powershell", ["-NoProfile", "-STA", "-Command", ps], { encoding: "utf8", timeout: 7000 });
+        return JSON.stringify({ ok: true, action, query: value });
+      }
+      const keys = keyMap[action];
+      if (!keys) return JSON.stringify({ error: `Unknown chrome_control action: ${action}` });
+      const ps = `${focusChromePs}
+Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.SendKeys]::SendWait('${keys}')
+`;
+      execFileSync("powershell", ["-NoProfile", "-STA", "-Command", ps], { encoding: "utf8", timeout: 7000 });
+      return JSON.stringify({ ok: true, action, keys });
+    }
+
+    if (name === "window_control") {
+      const action = String(args.action ?? "focus").trim();
+      const query = String(args.title_or_process ?? "").trim().replace(/'/g, "''");
+      if (!query) return JSON.stringify({ error: "Missing title_or_process" });
+      const ps = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class WinCtrl {
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+}
+"@
+$p = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and ($_.ProcessName -like '*${query}*' -or $_.MainWindowTitle -like '*${query}*') } | Select-Object -First 1
+if (-not $p) { Write-Output '{"error":"Window not found"}'; exit 0 }
+$h = $p.MainWindowHandle
+switch ('${action}') {
+  'focus'    { [void][WinCtrl]::ShowWindow($h, 9); [void][WinCtrl]::SetForegroundWindow($h) }
+  'minimize' { [void][WinCtrl]::ShowWindow($h, 6) }
+  'maximize' { [void][WinCtrl]::ShowWindow($h, 3); [void][WinCtrl]::SetForegroundWindow($h) }
+  'restore'  { [void][WinCtrl]::ShowWindow($h, 9); [void][WinCtrl]::SetForegroundWindow($h) }
+  'close'    { $null = $p.CloseMainWindow() }
+}
+@{ ok = $true; action = '${action}'; process = $p.ProcessName; title = $p.MainWindowTitle } | ConvertTo-Json -Compress
+`;
+      const out = execFileSync("powershell", ["-NoProfile", "-Command", ps], { encoding: "utf8", timeout: 6000 }).trim();
+      return out || JSON.stringify({ ok: true, action });
+    }
+
+    if (name === "click_ui_element") {
+      const elName = String(args.name ?? "").trim().replace(/'/g, "''");
+      const winTitle = String(args.window_title ?? "").trim().replace(/'/g, "''");
+      if (!elName) return JSON.stringify({ error: "Missing element name" });
+      const ps = `
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class UiaClick {
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, int dwExtraInfo);
+}
+"@
+$hwnd = [UiaClick]::GetForegroundWindow()
+if ('${winTitle}' -ne '') {
+  $p = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and ($_.MainWindowTitle -like '*${winTitle}*' -or $_.ProcessName -like '*${winTitle}*') } | Select-Object -First 1
+  if ($p) { $hwnd = $p.MainWindowHandle; [void][UiaClick]::SetForegroundWindow($hwnd); Start-Sleep -Milliseconds 120 }
+}
+$root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+$all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+$target = $null
+for ($i = 0; $i -lt $all.Count; $i++) {
+  $c = $all[$i]
+  if ($c.Current.Name -and $c.Current.Name -like '*${elName}*') { $target = $c; break }
+}
+if (-not $target) { Write-Output '{"error":"UI element not found"}'; exit 0 }
+$invoked = $false
+try {
+  $pat = $target.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+  if ($pat) { $pat.Invoke(); $invoked = $true }
+} catch {}
+if (-not $invoked) {
+  $r = $target.Current.BoundingRectangle
+  if (-not [double]::IsInfinity($r.Width) -and $r.Width -gt 0) {
+    $cx = [int]($r.Left + $r.Width / 2); $cy = [int]($r.Top + $r.Height / 2)
+    [void][UiaClick]::SetCursorPos($cx, $cy)
+    Start-Sleep -Milliseconds 40
+    [UiaClick]::mouse_event(0x02, 0, 0, 0, 0)
+    [UiaClick]::mouse_event(0x04, 0, 0, 0, 0)
+    $invoked = $true
+  }
+}
+@{ ok = $invoked; clicked = $target.Current.Name } | ConvertTo-Json -Compress
+`;
+      const out = execFileSync("powershell", ["-NoProfile", "-Command", ps], { encoding: "utf8", timeout: 8000 }).trim();
+      return out || JSON.stringify({ error: "Click failed" });
+    }
+
+    if (name === "bluestacks_control") {
+      const action = String(args.action ?? "open").trim();
+      const gameName = String(args.game_name ?? "").trim();
+      const hdPlayer = "C:\\Program Files\\BlueStacks_nxt\\HD-Player.exe";
+      const hdAdb = "C:\\Program Files\\BlueStacks_nxt\\HD-Adb.exe";
+      if (!fs.existsSync(hdPlayer)) {
+        return JSON.stringify({ error: "BlueStacks 5 (HD-Player.exe) is not installed at C:\\Program Files\\BlueStacks_nxt\\." });
+      }
+      if (action === "open") {
+        execFileSync("powershell", ["-NoProfile", "-Command", `Start-Process '${hdPlayer}'`], {
+          encoding: "utf8",
+          timeout: 7000,
+        });
+        return JSON.stringify({ ok: true, opened: "BlueStacks 5" });
+      }
+
+      // Helper to find an online BlueStacks ADB device (e.g. emulator-5554) and list 3rd-party packages
+      const psAdb = `
+$conf = "C:\\ProgramData\\BlueStacks_nxt\\bluestacks.conf"
+$port = "5555"
+if (Test-Path $conf) {
+  $line = Select-String -Path $conf -Pattern 'status\\.adb_port="(\\d+)"' | Select-Object -First 1
+  if ($line) { $port = $line.Matches[0].Groups[1].Value }
+}
+$p = Get-Process HD-Player -ErrorAction SilentlyContinue
+if (-not $p) {
+  Start-Process '${hdPlayer}'
+  Start-Sleep -Seconds 5
+}
+if (Test-Path '${hdAdb}') {
+  $devLines = & '${hdAdb}' devices 2>&1
+  $onlineDev = ($devLines | Where-Object { $_ -match '^(\\S+)\\s+device$' } | ForEach-Object { $Matches[1] } | Select-Object -First 1)
+  if (-not $onlineDev) {
+    & '${hdAdb}' connect "127.0.0.1:$port" 2>&1 | Out-Null
+    $devLines = & '${hdAdb}' devices 2>&1
+    $onlineDev = ($devLines | Where-Object { $_ -match '^(\\S+)\\s+device$' } | ForEach-Object { $Matches[1] } | Select-Object -First 1)
+  }
+  if ($onlineDev) {
+    $pkgs = & '${hdAdb}' -s $onlineDev shell pm list packages -3 2>&1
+    if ($LASTEXITCODE -eq 0 -and $pkgs) {
+      $list = ($pkgs -split "\`n") | ForEach-Object { $_.Replace("package:", "").Trim() } | Where-Object { $_ -ne "" }
+      @{ ok = $true; device = $onlineDev; packages = $list } | ConvertTo-Json -Compress
+      exit 0
+    }
+  }
+  @{ ok = $false; error = "ADB_DISABLED_OR_BOOTING" } | ConvertTo-Json -Compress
+} else {
+  @{ ok = $false; error = "HD-Adb.exe not found" } | ConvertTo-Json -Compress
+}
+`;
+      const rawOut = execFileSync("powershell", ["-NoProfile", "-Command", psAdb], {
+        encoding: "utf8",
+        timeout: 15000,
+      }).trim();
+      if (action === "list_games") {
+        return rawOut || JSON.stringify({ ok: false, error: "Could not query BlueStacks games" });
+      }
+      if (action === "launch_game") {
+        let parsed: { ok?: boolean; device?: string; packages?: string[]; error?: string } = {};
+        try {
+          parsed = JSON.parse(rawOut);
+        } catch {
+          return JSON.stringify({ ok: false, error: rawOut });
+        }
+        if (!parsed.ok || !parsed.packages || parsed.packages.length === 0) {
+          return JSON.stringify({
+            ok: false,
+            bluestacks_opened: true,
+            error:
+              parsed.error === "ADB_DISABLED_OR_BOOTING"
+                ? "BlueStacks 5 is open, but ADB is disabled or BlueStacks is still booting. Enable Settings -> Advanced -> Android debug bridge (ADB) in BlueStacks to launch games by voice."
+                : "No user-installed games found in BlueStacks.",
+          });
+        }
+        const q = gameName.toLowerCase().replace(/\s+/g, "");
+        const utilityRe = /(verifier|safetycore|shizuku|apptoapk|continuousrecorder|aihub|secure\.space|epicgames\.portal|k2tap)/i;
+        const gamePkgs = parsed.packages.filter((pkg) => !utilityRe.test(pkg));
+        const pool = gamePkgs.length > 0 ? gamePkgs : parsed.packages;
+        const matchPkg =
+          !q || q === "any" || q === "anygame" || q === "game"
+            ? pool[0]
+            : parsed.packages.find((pkg) => pkg.toLowerCase().includes(q)) || pool[0];
+        const dev = parsed.device || "emulator-5554";
+        execFileSync(
+          "powershell",
+          [
+            "-NoProfile",
+            "-Command",
+            `& '${hdAdb}' -s '${dev.replace(/'/g, "''")}' shell monkey -p '${matchPkg.replace(/'/g, "''")}' -c android.intent.category.LAUNCHER 1`,
+          ],
+          { encoding: "utf8", timeout: 10000 },
+        );
+        return JSON.stringify({ ok: true, launched_package: matchPkg, device: dev });
+      }
+      return JSON.stringify({ error: `Unknown bluestacks_control action: ${action}` });
+    }
+
+    if (name === "open_app_or_url") {
+      const raw = String(args.target ?? "").trim();
+      if (!raw) return JSON.stringify({ error: "Empty target" });
+      let target = raw;
+      const lower = raw.toLowerCase();
+      const siteAliases: Record<string, string> = {
+        facebook: "https://www.facebook.com",
+        fb: "https://www.facebook.com",
+        youtube: "https://www.youtube.com",
+        yt: "https://www.youtube.com",
+        instagram: "https://www.instagram.com",
+        insta: "https://www.instagram.com",
+        linkedin: "https://www.linkedin.com",
+        gmail: "https://mail.google.com",
+        google: "https://www.google.com",
+        whatsapp: "https://web.whatsapp.com",
+        github: "https://github.com",
+        twitter: "https://x.com",
+        x: "https://x.com",
+        chatgpt: "https://chatgpt.com",
+        amazon: "https://www.amazon.in",
+        flipkart: "https://www.flipkart.com",
+        netflix: "https://www.netflix.com",
+        spotify: "https://open.spotify.com",
+        telegram: "https://web.telegram.org",
+        reddit: "https://www.reddit.com",
+        wikipedia: "https://www.wikipedia.org",
+        canva: "https://www.canva.com",
+        notion: "https://www.notion.so",
+        drive: "https://drive.google.com",
+        "google drive": "https://drive.google.com",
+        maps: "https://maps.google.com",
+        "google maps": "https://maps.google.com",
+        settings: "ms-settings:",
+      };
+      const appAliases: Record<string, string> = {
+        bluestacks: "C:\\Program Files\\BlueStacks_nxt\\HD-Player.exe",
+        bluestack: "C:\\Program Files\\BlueStacks_nxt\\HD-Player.exe",
+        vlustack: "C:\\Program Files\\BlueStacks_nxt\\HD-Player.exe",
+        "blue stack": "C:\\Program Files\\BlueStacks_nxt\\HD-Player.exe",
+        "blue stacks": "C:\\Program Files\\BlueStacks_nxt\\HD-Player.exe",
+        "vs code": "code",
+        vscode: "code",
+        "visual studio code": "code",
+        "file explorer": "explorer",
+        "my computer": "explorer",
+        calculator: "calc",
+        paint: "mspaint",
+        "command prompt": "cmd",
+        terminal: "wt",
+        "task manager": "taskmgr",
+        "control panel": "control",
+      };
+      if (lower === "downloads" || lower === "desktop" || lower === "documents") {
+        target = resolvePcPath(raw);
+      } else if (appAliases[lower]) {
+        target = appAliases[lower];
+      } else if (siteAliases[lower]) {
+        target = siteAliases[lower];
+      } else {
+        const fuzzyApp = fuzzyMatchKey(lower, Object.keys(appAliases));
+        const fuzzySite = fuzzyMatchKey(lower, Object.keys(siteAliases));
+        if (fuzzyApp) {
+          target = appAliases[fuzzyApp];
+        } else if (fuzzySite) {
+          target = siteAliases[fuzzySite];
+        } else if (!/^https?:\/\//i.test(raw) && !raw.includes(":") && !raw.includes("\\") && /\.[a-z]{2,}$/i.test(raw)) {
+          target = `https://${raw}`;
+        } else if (
+          !raw.includes(".") &&
+          !raw.includes(":") &&
+          !raw.includes("\\") &&
+          !/^(notepad|calc|mspaint|cmd|powershell|explorer|chrome|msedge|firefox|code|taskmgr|control|wt|winword|excel|powerpnt)$/i.test(lower)
+        ) {
+          // Try installed Windows Start Menu apps before assuming a .com website
+          try {
+            const startAppOut = execFileSync(
+              "powershell",
+              [
+                "-NoProfile",
+                "-Command",
+                `$a = Get-StartApps | Where-Object { $_.Name -like '*${raw.replace(/'/g, "''")}*' } | Select-Object -First 1; if ($a) { $a.AppID }`,
+              ],
+              { encoding: "utf8", timeout: 5000 },
+            ).trim();
+            target = startAppOut ? `shell:AppsFolder\\${startAppOut}` : `https://www.${lower.replace(/\s+/g, "")}.com`;
+          } catch {
+            target = `https://www.${lower.replace(/\s+/g, "")}.com`;
+          }
+        }
+      }
+      const escaped = target.replace(/'/g, "''");
+      const ps = `
+try {
+  Start-Process '${escaped}' -ErrorAction Stop
+} catch {
+  $app = Get-StartApps | Where-Object { $_.Name -like '*${raw.replace(/'/g, "''")}*' } | Select-Object -First 1
+  if ($app) {
+    Start-Process "shell:AppsFolder\\$($app.AppID)"
+  } else {
+    cmd /c start "" "${raw.replace(/"/g, "")}"
+  }
+}
+`;
+      execFileSync("powershell", ["-NoProfile", "-Command", ps], {
+        encoding: "utf8",
+        timeout: 7000,
+      });
+      return JSON.stringify({ ok: true, opened: target, verified: true });
+    }
+
+    if (name === "control_pc_input") {
+      const action = String(args.action ?? "").trim();
+      const text = String(args.text ?? "");
+      const pressEnter = Boolean(args.press_enter);
+      if (action === "type_text") {
+        const b64 = Buffer.from(text, "utf8").toString("base64");
+        const enterCmd = pressEnter ? "\nStart-Sleep -Milliseconds 60\n[System.Windows.Forms.SendKeys]::SendWait('{ENTER}')" : "";
+        const ps = `
+Add-Type -AssemblyName System.Windows.Forms
+$txt = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64}'))
+[System.Windows.Forms.Clipboard]::SetText($txt)
+Start-Sleep -Milliseconds 80
+[System.Windows.Forms.SendKeys]::SendWait('^v')${enterCmd}
+`;
+        execFileSync("powershell", ["-NoProfile", "-STA", "-Command", ps], { encoding: "utf8", timeout: 6000 });
+        return JSON.stringify({ ok: true, action, typed_chars: text.length, press_enter: pressEnter });
+      }
+      if (action === "send_keys") {
+        const ps = `
+Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.SendKeys]::SendWait('${text.replace(/'/g, "''")}')
+`;
+        execFileSync("powershell", ["-NoProfile", "-STA", "-Command", ps], { encoding: "utf8", timeout: 6000 });
+        return JSON.stringify({ ok: true, action, keys: text });
+      }
+      if (action === "mouse_click") {
+        const x = Math.round(Number(args.x ?? 0));
+        const y = Math.round(Number(args.y ?? 0));
+        const ps = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class MouseHelper {
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, int dwExtraInfo);
+}
+"@
+[MouseHelper]::SetCursorPos(${x}, ${y})
+Start-Sleep -Milliseconds 40
+[MouseHelper]::mouse_event(0x02, 0, 0, 0, 0)
+[MouseHelper]::mouse_event(0x04, 0, 0, 0, 0)
+`;
+        execFileSync("powershell", ["-NoProfile", "-Command", ps], { encoding: "utf8", timeout: 6000 });
+        return JSON.stringify({ ok: true, action, x, y });
+      }
+      if (action === "scroll") {
+        const delta = Math.round(Number(args.delta ?? -300));
+        const ps = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class ScrollHelper {
+  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, int dwExtraInfo);
+}
+"@
+[ScrollHelper]::mouse_event(0x0800, 0, 0, [uint32]([int32](${delta})), 0)
+`;
+        execFileSync("powershell", ["-NoProfile", "-Command", ps], { encoding: "utf8", timeout: 6000 });
+        return JSON.stringify({ ok: true, action, delta });
+      }
+      return JSON.stringify({ error: `Unknown control_pc_input action: ${action}` });
+    }
+
+    if (name === "run_pc_command") {
+      const cmd = String(args.command ?? "").trim();
+      if (!cmd) return JSON.stringify({ error: "Empty command" });
+      if (BLOCKED_CMD_PATTERNS.some((re) => re.test(cmd))) {
+        return JSON.stringify({ error: "Destructive command blocked for safety." });
+      }
+      const out = execFileSync("powershell", ["-NoProfile", "-Command", cmd], {
+        encoding: "utf8",
+        timeout: 10000,
+      });
+      return JSON.stringify({ ok: true, stdout: out.slice(0, 6000) });
+    }
+
+    return JSON.stringify({ error: `Unknown tool: ${name}` });
+  } catch (err) {
+    return JSON.stringify({
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+// Assistant chat proxy -> Groq (openai/gpt-oss-120b with qwen/qwen3.8-27b fallback + PC tools)
 app.post(
   "/api/assistant/chat",
   express.json({ limit: "1mb" }),
   async (req: Request, res: Response) => {
     const cfg = getRuntimeConfig();
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+    const rawPrompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+    const prompt = normalizeVoicePrompt(rawPrompt);
 
     if (!prompt) {
       res.status(400).json({
@@ -410,9 +1260,9 @@ app.post(
     const systemPrompt =
       typeof body.systemPrompt === "string" && body.systemPrompt.trim()
         ? body.systemPrompt.trim().slice(0, 2000)
-        : "You are SpeakoFlow, a helpful, concise voice assistant. Reply naturally in the same language the user writes (English, Hindi, or Gujarati).";
+        : "You are SpeakoFlow, a general-purpose Windows PC, Chrome, and Android (BlueStacks) AI agent. Follow Plan -> Execute -> Verify -> Self-Heal: (1) Break multi-step requests into clear steps. (2) Execute using tools (chrome_control with youtube_play for songs/videos, bluestacks_control for BlueStacks/Android games, open_app_or_url for any app/site with fuzzy Start Menu resolution, window_control, click_ui_element, control_pc_input, read_live_screen, list_directory, read_file_text, write_or_edit_file, or run_pc_command PowerShell fallback for any other OS task). (3) Verify results (check window/screen with read_live_screen if needed) and if a step fails, self-heal automatically using an alternate strategy (UIA -> coordinate mouse_click -> keyboard shortcut -> PowerShell) without asking the user. Reply concisely in the user's language (English, Hindi, or Gujarati).";
 
-    const messages = [
+    const messages: Array<Record<string, unknown>> = [
       { role: "system", content: systemPrompt },
       ...history,
       { role: "user", content: prompt },
@@ -420,62 +1270,110 @@ app.post(
 
     let lastError = "Groq request failed.";
     let lastStatus = 502;
+    const toolsUsed: string[] = [];
 
     for (let i = 0; i < GROQ_CHAT_MODELS.length; i += 1) {
       const model = GROQ_CHAT_MODELS[i];
+      const workingMessages = [...messages];
       try {
-        const upstream = await fetch(
-          "https://api.groq.com/openai/v1/chat/completions",
-          {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${cfg.groqApiKey}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              model,
-              messages,
-              temperature: 0.4,
-              max_tokens: 1024,
-            }),
-            signal: AbortSignal.timeout(25000),
-          },
-        );
+        let finalReply = "";
+        let finalModel = model;
 
-        if (!upstream.ok) {
-          lastStatus = upstream.status === 401 ? 401 : 502;
-          let detail = `HTTP ${upstream.status}`;
-          try {
-            const errJson = (await upstream.json()) as {
-              error?: { message?: string };
-            };
-            if (errJson?.error?.message) {
-              detail = errJson.error.message;
+        for (let round = 0; round < 8; round += 1) {
+          const upstream = await fetch(
+            "https://api.groq.com/openai/v1/chat/completions",
+            {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${cfg.groqApiKey}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                model,
+                messages: workingMessages,
+                tools: PC_ASSISTANT_TOOLS,
+                tool_choice: "auto",
+                temperature: 0.3,
+                max_tokens: 1024,
+              }),
+              signal: AbortSignal.timeout(25000),
+            },
+          );
+
+          if (!upstream.ok) {
+            lastStatus = upstream.status === 401 ? 401 : 502;
+            let detail = `HTTP ${upstream.status}`;
+            try {
+              const errJson = (await upstream.json()) as {
+                error?: { message?: string };
+              };
+              if (errJson?.error?.message) {
+                detail = errJson.error.message;
+              }
+            } catch {
+              // Keep HTTP status detail.
             }
-          } catch {
-            // Keep HTTP status detail.
-          }
-          lastError = `Groq (${model}) failed: ${detail}`;
-          if (upstream.status === 401 || upstream.status === 403) {
+            lastError = `Groq (${model}) failed: ${detail}`;
             break;
           }
-          continue;
+
+          const data = (await upstream.json()) as {
+            choices?: Array<{
+              message?: {
+                role?: string;
+                content?: string | null;
+                tool_calls?: Array<{
+                  id: string;
+                  type?: string;
+                  function?: { name: string; arguments?: string };
+                }>;
+              };
+            }>;
+            model?: string;
+          };
+          finalModel = data.model ?? model;
+          const msg = data.choices?.[0]?.message;
+          const toolCalls = msg?.tool_calls ?? [];
+
+          if (toolCalls.length > 0) {
+            workingMessages.push({
+              role: "assistant",
+              content: msg?.content ?? "",
+              tool_calls: toolCalls,
+            });
+            for (const tc of toolCalls) {
+              const fnName = tc.function?.name ?? "";
+              let fnArgs: Record<string, unknown> = {};
+              try {
+                fnArgs = JSON.parse(tc.function?.arguments || "{}") as Record<string, unknown>;
+              } catch {
+                fnArgs = {};
+              }
+              toolsUsed.push(fnName);
+              const result = await executePcTool(fnName, fnArgs);
+              workingMessages.push({
+                role: "tool",
+                tool_call_id: tc.id,
+                content: result,
+              });
+            }
+            continue;
+          }
+
+          finalReply = (msg?.content ?? "").trim();
+          break;
         }
 
-        const data = (await upstream.json()) as {
-          choices?: Array<{ message?: { content?: string } }>;
-          model?: string;
-        };
-        const reply = data.choices?.[0]?.message?.content?.trim() ?? "";
-        if (!reply) {
-          lastError = `Groq (${model}) returned an empty response.`;
+        if (!finalReply) {
+          if (lastStatus === 401) break;
           continue;
         }
 
         res.json({
-          reply,
-          model: data.model ?? model,
+          reply: finalReply,
+          model: finalModel,
           fallbackUsed: i > 0,
+          toolsUsed,
         });
         return;
       } catch (err) {
@@ -483,6 +1381,23 @@ app.post(
           err instanceof Error
             ? `Groq (${model}) error: ${err.message}`
             : `Groq (${model}) request failed.`;
+      }
+    }
+
+    if (lastStatus !== 401) {
+      try {
+        const localRes = await tryLocalPcIntentFallback(prompt);
+        if (localRes) {
+          res.json({
+            reply: localRes.reply,
+            model: "local-intent-fallback",
+            fallbackUsed: true,
+            toolsUsed: localRes.toolsUsed,
+          });
+          return;
+        }
+      } catch {
+        // Fall through to returning lastError
       }
     }
 

@@ -36,6 +36,7 @@ interface ChatMessage {
   content: string;
   model?: string;
   fallbackUsed?: boolean;
+  toolsUsed?: string[];
 }
 
 interface ConfigStatus {
@@ -182,6 +183,7 @@ export const AssistantPage: React.FC = () => {
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [selectedVoice, setSelectedVoice] = useState("af_heart");
   const [autoSpeak, setAutoSpeak] = useState(false);
+  const [continuousMode, setContinuousMode] = useState(false);
   const [ttsStatus, setTtsStatus] = useState<string | null>(null);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [voicePrefs, setVoicePrefs] = useState<VoicePrefs>(DEFAULT_VOICE_PREFS);
@@ -193,6 +195,21 @@ export const AssistantPage: React.FC = () => {
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const messagesRef = useRef<ChatMessage[]>([]);
+  const continuousRef = useRef(false);
+  const askingRef = useRef(false);
+  const isRecordingRef = useRef(false);
+  const isTranscribingRef = useRef(false);
+  const silentRoundsRef = useRef(0);
+  const vadTimerRef = useRef<number | null>(null);
+  const vadCtxRef = useRef<AudioContext | null>(null);
+  const bargeInTimerRef = useRef<number | null>(null);
+  const bargeInCtxRef = useRef<AudioContext | null>(null);
+  const bargeInStreamRef = useRef<MediaStream | null>(null);
+  const playbackResolveRef = useRef<(() => void) | null>(null);
+  const startVoiceRef = useRef<() => Promise<void>>(async () => {});
+
+  messagesRef.current = messages;
 
   useEffect(() => {
     if (isSpeaking) {
@@ -220,9 +237,109 @@ export const AssistantPage: React.FC = () => {
       window.speechSynthesis.cancel();
     }
     setIsSpeaking(false);
+    if (playbackResolveRef.current) {
+      const resolve = playbackResolveRef.current;
+      playbackResolveRef.current = null;
+      resolve();
+    }
   }, []);
 
+  const stopBargeInMonitor = useCallback(() => {
+    if (bargeInTimerRef.current !== null) {
+      window.clearInterval(bargeInTimerRef.current);
+      bargeInTimerRef.current = null;
+    }
+    if (bargeInCtxRef.current) {
+      void bargeInCtxRef.current.close().catch(() => {});
+      bargeInCtxRef.current = null;
+    }
+    if (bargeInStreamRef.current) {
+      bargeInStreamRef.current.getTracks().forEach((track) => track.stop());
+      bargeInStreamRef.current = null;
+    }
+  }, []);
+
+  const startBargeInMonitor = useCallback(
+    (onInterrupt: () => void) => {
+      let active = true;
+      if (
+        typeof navigator === "undefined" ||
+        !navigator.mediaDevices?.getUserMedia ||
+        typeof AudioContext === "undefined"
+      ) {
+        return () => {
+          active = false;
+        };
+      }
+      void navigator.mediaDevices
+        .getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        })
+        .then((stream) => {
+          if (!active) {
+            stream.getTracks().forEach((t) => t.stop());
+            return;
+          }
+          bargeInStreamRef.current = stream;
+          const ctx = new AudioContext();
+          bargeInCtxRef.current = ctx;
+          const src = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 1024;
+          src.connect(analyser);
+          const buf = new Uint8Array(analyser.fftSize);
+          let speechFrames = 0;
+          let elapsedMs = 0;
+          bargeInTimerRef.current = window.setInterval(() => {
+            if (!active) return;
+            elapsedMs += 100;
+            // Brief grace period so speaker startup doesn't false-trigger
+            if (elapsedMs < 350) return;
+            analyser.getByteTimeDomainData(buf);
+            let sum = 0;
+            for (let i = 0; i < buf.length; i++) {
+              const v = (buf[i] - 128) / 128;
+              sum += v * v;
+            }
+            const rms = Math.sqrt(sum / buf.length);
+            if (rms > 0.032) {
+              speechFrames += 1;
+              if (speechFrames >= 3) {
+                active = false;
+                stopBargeInMonitor();
+                onInterrupt();
+              }
+            } else {
+              speechFrames = 0;
+            }
+          }, 100);
+        })
+        .catch(() => {
+          // Mic unavailable for barge-in; normal post-reply listening still works
+        });
+
+      return () => {
+        active = false;
+        stopBargeInMonitor();
+      };
+    },
+    [stopBargeInMonitor],
+  );
+
   const stopMicResources = useCallback(() => {
+    stopBargeInMonitor();
+    if (vadTimerRef.current !== null) {
+      window.clearInterval(vadTimerRef.current);
+      vadTimerRef.current = null;
+    }
+    if (vadCtxRef.current) {
+      void vadCtxRef.current.close().catch(() => {});
+      vadCtxRef.current = null;
+    }
     if (mediaStreamRef.current) {
       mediaStreamRef.current.getTracks().forEach((track) => track.stop());
       mediaStreamRef.current = null;
@@ -392,10 +509,24 @@ export const AssistantPage: React.FC = () => {
         voiceId.startsWith("hf_") ||
         voiceId.startsWith("hm_") ||
         /[\u0900-\u097F]/.test(text);
+      const wantsFemale = voiceId.includes("f_");
       const availableVoices = window.speechSynthesis.getVoices();
-      const matchedVoice = wantsHindi
-        ? availableVoices.find((v) => v.lang.toLowerCase().startsWith("hi"))
-        : availableVoices.find((v) => v.lang.toLowerCase().startsWith("en"));
+      const genderPattern = wantsFemale
+        ? /\b(zira|heera|kalpana|swara|aria|jenny|hazel|samantha|female)\b/i
+        : /\b(david|ravi|mark|madhur|guy|george|male)\b/i;
+      const pickVoice = (langPrefix: string) => {
+        const langMatches = availableVoices.filter((v) =>
+          v.lang.toLowerCase().startsWith(langPrefix)
+        );
+        return (
+          langMatches.find((v) => genderPattern.test(v.name)) ||
+          langMatches[0]
+        );
+      };
+      const matchedVoice =
+        (wantsHindi ? pickVoice("hi") : undefined) ||
+        pickVoice("en") ||
+        availableVoices.find((v) => genderPattern.test(v.name));
       if (matchedVoice) {
         utter.voice = matchedVoice;
         utter.lang = matchedVoice.lang;
@@ -403,13 +534,7 @@ export const AssistantPage: React.FC = () => {
         utter.lang = "hi-IN";
       }
       utter.onstart = () => setIsSpeaking(true);
-      utter.onend = () => setIsSpeaking(false);
-      utter.onerror = () => {
-        setIsSpeaking(false);
-        setTtsStatus("Browser speech synthesis failed.");
-      };
       setIsSpeaking(true);
-      window.speechSynthesis.speak(utter);
       const whisperNote = profile.whisperActive
         ? ` · Whisper Mode (${Math.round(profile.volume * 100)}% vol)`
         : "";
@@ -418,6 +543,38 @@ export const AssistantPage: React.FC = () => {
           `Local Kokoro not running — speaking with browser voice (${matchedVoice?.name ?? utter.lang})`) +
           `${whisperNote}.`,
       );
+      return new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          if (playbackResolveRef.current === finish) {
+            playbackResolveRef.current = null;
+          }
+          setIsSpeaking(false);
+          resolve();
+        };
+        playbackResolveRef.current = finish;
+        const safetyMs = Math.min(30000, Math.max(4000, text.length * 95));
+        const timer = window.setTimeout(finish, safetyMs);
+        utter.onend = () => {
+          window.clearTimeout(timer);
+          finish();
+        };
+        utter.onerror = (ev) => {
+          window.clearTimeout(timer);
+          const errCode = (ev as SpeechSynthesisErrorEvent | undefined)?.error;
+          if (errCode !== "interrupted" && errCode !== "canceled") {
+            setTtsStatus("Browser speech synthesis failed.");
+          }
+          finish();
+        };
+        window.setTimeout(() => {
+          if (!settled) {
+            window.speechSynthesis.speak(utter);
+          }
+        }, 40);
+      });
     },
     [voicePrefs.whisperMode, voicePrefs.whisperVolume],
   );
@@ -460,21 +617,40 @@ export const AssistantPage: React.FC = () => {
           audio.volume = profile.volume;
           audio.playbackRate = profile.rate;
           audioElRef.current = audio;
-          audio.onended = () => stopAudioPlayback();
-          audio.onerror = () => {
-            stopAudioPlayback();
-            speakWithBrowserFallback(
-              text,
-              selectedVoice,
-              "Kokoro audio could not play — switched to browser voice.",
-            );
-          };
           setIsSpeaking(true);
-          await audio.play();
           const whisperNote = profile.whisperActive
             ? ` · Whisper Mode (${Math.round(profile.volume * 100)}% vol)`
             : "";
           setTtsStatus(`Speaking via local Kokoro (${selectedVoice})${whisperNote}.`);
+          await new Promise<void>((resolve) => {
+            let settled = false;
+            const finish = () => {
+              if (settled) return;
+              settled = true;
+              if (playbackResolveRef.current === finish) {
+                playbackResolveRef.current = null;
+              }
+              resolve();
+            };
+            playbackResolveRef.current = finish;
+            audio.onended = () => {
+              stopAudioPlayback();
+              finish();
+            };
+            audio.onerror = () => {
+              stopAudioPlayback();
+              speakWithBrowserFallback(
+                text,
+                selectedVoice,
+                "Kokoro audio could not play — switched to browser voice.",
+              );
+              finish();
+            };
+            audio.play().catch(() => {
+              stopAudioPlayback();
+              finish();
+            });
+          });
           return;
         }
       } catch {
@@ -495,7 +671,7 @@ export const AssistantPage: React.FC = () => {
       }
 
       // 3) Instant browser speechSynthesis fallback
-      speakWithBrowserFallback(text, selectedVoice);
+      await speakWithBrowserFallback(text, selectedVoice);
     },
     [
       isSpeaking,
@@ -508,82 +684,122 @@ export const AssistantPage: React.FC = () => {
     ],
   );
 
-  const handleDirectAsk = async () => {
-    const q = promptInput.trim();
-    if (!q || asking) return;
-    setAsking(true);
-    setAskError(null);
-    setPromptInput("");
+  const sendPromptText = useCallback(
+    async (rawText: string) => {
+      const q = rawText.trim();
+      if (!q || askingRef.current) return;
+      askingRef.current = true;
+      setAsking(true);
+      setAskError(null);
+      setPromptInput("");
 
-    const userMsg: ChatMessage = {
-      id: `u-${Date.now()}`,
-      role: "user",
-      content: q,
-    };
-    const nextHistory = [...messages, userMsg];
-    setMessages(nextHistory);
+      const userMsg: ChatMessage = {
+        id: `u-${Date.now()}`,
+        role: "user",
+        content: q,
+      };
+      const priorHistory = messagesRef.current.map((m) => ({
+        role: m.role,
+        content: m.content,
+      }));
+      setMessages((prev) => [...prev, userMsg]);
 
-    try {
-      const resp = await fetch("/api/assistant/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          prompt: q,
-          history: messages.map((m) => ({ role: m.role, content: m.content })),
-        }),
-      });
-      const contentType = resp.headers.get("content-type") ?? "";
-      if (contentType.includes("application/json")) {
-        const data = (await resp.json()) as {
-          reply?: string;
-          model?: string;
-          fallbackUsed?: boolean;
-          error?: string;
-        };
-        if (!resp.ok || !data.reply) {
+      try {
+        const resp = await fetch("/api/assistant/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            prompt: q,
+            history: priorHistory,
+          }),
+        });
+        const contentType = resp.headers.get("content-type") ?? "";
+        if (contentType.includes("application/json")) {
+          const data = (await resp.json()) as {
+            reply?: string;
+            model?: string;
+            fallbackUsed?: boolean;
+            toolsUsed?: string[];
+            error?: string;
+          };
+          if (!resp.ok || !data.reply) {
+            setAskError(
+              data.error || `Groq request failed (HTTP ${resp.status}).`,
+            );
+            askingRef.current = false;
+            setAsking(false);
+            return;
+          }
+          const assistantMsg: ChatMessage = {
+            id: `a-${Date.now()}`,
+            role: "assistant",
+            content: data.reply,
+            model: data.model,
+            fallbackUsed: data.fallbackUsed,
+            toolsUsed: data.toolsUsed,
+          };
+          setMessages((prev) => [...prev, assistantMsg]);
+          askingRef.current = false;
+          setAsking(false);
+          if (autoSpeak || continuousRef.current) {
+            let bargedIn = false;
+            const stopBargeIn = continuousRef.current
+              ? startBargeInMonitor(() => {
+                  bargedIn = true;
+                  setVoiceStatus("Interrupted — listening to you...");
+                  stopAudioPlayback();
+                })
+              : () => {};
+            try {
+              await handleSpeakReply(data.reply);
+            } finally {
+              stopBargeIn();
+            }
+            if (continuousRef.current) {
+              if (bargedIn) {
+                setVoiceStatus("Interrupted — listening to you...");
+                void startVoiceRef.current();
+              } else {
+                // Brief cooldown so speaker echo decays before mic re-opens
+                await new Promise((r) => window.setTimeout(r, 450));
+                if (continuousRef.current) {
+                  setVoiceStatus("Live Talk: listening for your next question...");
+                  void startVoiceRef.current();
+                }
+              }
+            }
+          }
+          return;
+        }
+      } catch (err) {
+        if (!isRealTauri()) {
           setAskError(
-            data.error || `Groq request failed (HTTP ${resp.status}).`,
+            err instanceof Error
+              ? `Could not reach assistant server: ${err.message}`
+              : "Could not reach assistant server.",
           );
           setAsking(false);
           return;
         }
-        const assistantMsg: ChatMessage = {
-          id: `a-${Date.now()}`,
-          role: "assistant",
-          content: data.reply,
-          model: data.model,
-          fallbackUsed: data.fallbackUsed,
-        };
-        setMessages((prev) => [...prev, assistantMsg]);
-        setAsking(false);
-        if (autoSpeak) {
-          void handleSpeakReply(data.reply);
-        }
-        return;
       }
-    } catch (err) {
-      if (!isRealTauri()) {
-        setAskError(
-          err instanceof Error
-            ? `Could not reach assistant server: ${err.message}`
-            : "Could not reach assistant server.",
-        );
-        setAsking(false);
-        return;
-      }
-    }
 
-    // Real Tauri desktop fallback
-    try {
-      const res = await commands.assistantSendText(q);
-      if (res.status !== "ok") {
-        setAskError(String(res.error));
+      // Real Tauri desktop fallback
+      try {
+        const res = await commands.assistantSendText(q);
+        if (res.status !== "ok") {
+          setAskError(String(res.error));
+          setAsking(false);
+        }
+      } catch (err) {
+        setAskError(err instanceof Error ? err.message : String(err));
         setAsking(false);
       }
-    } catch (err) {
-      setAskError(err instanceof Error ? err.message : String(err));
-      setAsking(false);
-    }
+    },
+    [asking, autoSpeak, handleSpeakReply, messages, startBargeInMonitor, stopAudioPlayback],
+  );
+
+  const handleDirectAsk = async () => {
+    await sendPromptText(promptInput);
   };
 
   const startBrowserSpeechFallback = () => {
@@ -607,8 +823,13 @@ export const AssistantPage: React.FC = () => {
       rec.onresult = (event) => {
         const transcript = event.results?.[0]?.[0]?.transcript?.trim() ?? "";
         if (transcript) {
-          setPromptInput((prev) => (prev ? `${prev} ${transcript}` : transcript));
-          setVoiceStatus("Voice inserted into input box.");
+          if (continuousRef.current) {
+            setVoiceStatus(`Heard: "${transcript}" — sending...`);
+            void sendPromptText(transcript);
+          } else {
+            setPromptInput((prev) => (prev ? `${prev} ${transcript}` : transcript));
+            setVoiceStatus("Voice inserted into input box.");
+          }
         } else {
           setVoiceStatus("No speech detected. Try again.");
         }
@@ -639,7 +860,7 @@ export const AssistantPage: React.FC = () => {
   const handleToggleVoiceInput = async () => {
     setMicError(null);
 
-    if (isRecording) {
+    if (isRecordingRef.current || mediaRecorderRef.current?.state === "recording") {
       if (speechRecRef.current) {
         speechRecRef.current.stop();
         return;
@@ -695,22 +916,50 @@ export const AssistantPage: React.FC = () => {
 
       recorder.onerror = () => {
         setMicError("Audio recording failed. Please try again.");
+        isRecordingRef.current = false;
         setIsRecording(false);
         setVoiceStatus(null);
         stopMicResources();
       };
 
+      let vadHeardSpeech = false;
+      let timedOutSilent = false;
       recorder.onstop = () => {
         const blob = new Blob(chunksRef.current, { type: mimeType });
         chunksRef.current = [];
         stopMicResources();
+        isRecordingRef.current = false;
         setIsRecording(false);
 
-        if (blob.size < 200) {
-          setVoiceStatus("Recording was too short. Hold and speak clearly.");
+        if (continuousRef.current && timedOutSilent && !vadHeardSpeech) {
+          silentRoundsRef.current += 1;
+          if (silentRoundsRef.current >= 3) {
+            continuousRef.current = false;
+            setContinuousMode(false);
+            setVoiceStatus("Live Talk paused (no speech detected). Click Live Talk to resume.");
+          } else {
+            setVoiceStatus("Live Talk: still listening... speak whenever ready.");
+            window.setTimeout(() => {
+              if (continuousRef.current) void startVoiceRef.current();
+            }, 150);
+          }
+          return;
+        }
+        silentRoundsRef.current = 0;
+
+        if (blob.size < 50) {
+          if (continuousRef.current) {
+            setVoiceStatus("Live Talk: still listening...");
+            window.setTimeout(() => {
+              if (continuousRef.current) void startVoiceRef.current();
+            }, 200);
+          } else {
+            setVoiceStatus("Recording was too short. Hold and speak clearly.");
+          }
           return;
         }
 
+        isTranscribingRef.current = true;
         setIsTranscribing(true);
         setVoiceStatus(
           `Transcribing via Groq Whisper (${configStatus?.whisperModel ?? "whisper-large-v3-turbo"})...`,
@@ -747,11 +996,36 @@ export const AssistantPage: React.FC = () => {
               return;
             }
             const text = (data.text ?? "").trim();
-            if (text) {
-              setPromptInput((prev) => (prev ? `${prev} ${text}` : text));
-              setVoiceStatus(`Transcribed with ${data.model ?? "Whisper"}.`);
+            isTranscribingRef.current = false;
+            setIsTranscribing(false);
+            const isSilenceHallucination =
+              text.length < 2 ||
+              /^(thank you\.?|thanks for watching\.?|you\.?|bye\.?|\.+)$/i.test(text);
+            if (text && !(continuousRef.current && isSilenceHallucination)) {
+              silentRoundsRef.current = 0;
+              if (continuousRef.current) {
+                setVoiceStatus(`Heard: "${text}" — sending...`);
+                void sendPromptText(text);
+              } else {
+                setPromptInput((prev) => (prev ? `${prev} ${text}` : text));
+                setVoiceStatus(`Transcribed with ${data.model ?? "Whisper"}.`);
+              }
             } else {
-              setVoiceStatus("No speech detected in recording.");
+              if (continuousRef.current) {
+                silentRoundsRef.current += 1;
+                if (silentRoundsRef.current >= 3) {
+                  continuousRef.current = false;
+                  setContinuousMode(false);
+                  setVoiceStatus("Live Talk paused (only silence/noise heard). Click Live Talk to resume.");
+                } else {
+                  setVoiceStatus("Live Talk listening... speak whenever ready.");
+                  window.setTimeout(() => {
+                    if (continuousRef.current) void startVoiceRef.current();
+                  }, 200);
+                }
+              } else {
+                setVoiceStatus("No speech detected in recording.");
+              }
             }
           })
           .catch((err) => {
@@ -763,13 +1037,74 @@ export const AssistantPage: React.FC = () => {
             setVoiceStatus(null);
           })
           .finally(() => {
+            isTranscribingRef.current = false;
             setIsTranscribing(false);
           });
       };
 
-      recorder.start();
+      recorder.start(250);
+      isRecordingRef.current = true;
       setIsRecording(true);
-      setVoiceStatus("Recording... click Stop when finished speaking.");
+      setVoiceStatus(
+        continuousRef.current
+          ? "Live Talk listening... speak naturally (auto-sends on pause)."
+          : "Recording... click Stop when finished speaking.",
+      );
+
+      // Silence VAD auto-stop for hands-free Live Talk mode
+      if (continuousRef.current && typeof AudioContext !== "undefined") {
+        try {
+          const ctx = new AudioContext();
+          vadCtxRef.current = ctx;
+          const src = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 1024;
+          src.connect(analyser);
+          const buf = new Uint8Array(analyser.fftSize);
+          let speechFrames = 0;
+          let silenceMs = 0;
+          let totalMs = 0;
+          vadTimerRef.current = window.setInterval(() => {
+            if (!mediaRecorderRef.current || mediaRecorderRef.current.state !== "recording") return;
+            analyser.getByteTimeDomainData(buf);
+            let sum = 0;
+            for (let i = 0; i < buf.length; i++) {
+              const v = (buf[i] - 128) / 128;
+              sum += v * v;
+            }
+            const rms = Math.sqrt(sum / buf.length);
+            totalMs += 100;
+            if (rms > 0.008) {
+              speechFrames += 1;
+              if (speechFrames >= 2) {
+                vadHeardSpeech = true;
+              }
+              silenceMs = 0;
+            } else if (vadHeardSpeech) {
+              silenceMs += 100;
+              if (silenceMs >= 1400) {
+                if (vadTimerRef.current !== null) {
+                  window.clearInterval(vadTimerRef.current);
+                  vadTimerRef.current = null;
+                }
+                mediaRecorderRef.current.stop();
+              }
+            } else {
+              speechFrames = 0;
+              if (totalMs >= 10000) {
+                timedOutSilent = true;
+                if (vadTimerRef.current !== null) {
+                  window.clearInterval(vadTimerRef.current);
+                  vadTimerRef.current = null;
+                }
+                mediaRecorderRef.current.stop();
+              }
+            }
+          }, 100);
+        } catch {
+          // VAD unavailable; user can still click Stop manually
+        }
+      }
     } catch (err) {
       setMicError(describeMicError(err));
       setIsRecording(false);
@@ -777,6 +1112,53 @@ export const AssistantPage: React.FC = () => {
       stopMicResources();
     }
   };
+
+  startVoiceRef.current = async () => {
+    if (!isRecordingRef.current && !isTranscribingRef.current && !askingRef.current) {
+      await handleToggleVoiceInput();
+    }
+  };
+
+  const toggleContinuousTalk = useCallback(() => {
+    const next = !continuousRef.current;
+    continuousRef.current = next;
+    silentRoundsRef.current = 0;
+    setContinuousMode(next);
+    if (next) {
+      setAutoSpeak(true);
+      setVoiceStatus("Live Talk started — speak naturally, AI will auto-reply and keep listening.");
+      if (!isRecording && !isTranscribing && !asking) {
+        void handleToggleVoiceInput();
+      }
+    } else {
+      stopAudioPlayback();
+      if (isRecording) {
+        void handleToggleVoiceInput();
+      }
+      setVoiceStatus("Live Talk ended.");
+    }
+  }, [asking, isRecording, isTranscribing, stopAudioPlayback]);
+
+  // In-browser shortcuts: Ctrl+Alt+C toggles Live Talk; Ctrl+Alt toggles Voice Input.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey && e.altKey && (e.key === "c" || e.key === "C")) {
+        e.preventDefault();
+        toggleContinuousTalk();
+      } else if (
+        e.ctrlKey &&
+        e.altKey &&
+        !e.shiftKey &&
+        !e.metaKey &&
+        (e.key === "Alt" || e.key === "Control") &&
+        !e.repeat
+      ) {
+        void handleToggleVoiceInput();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [toggleContinuousTalk]);
 
   const setEnabled = async (value: boolean) => {
     setSwitching(true);
@@ -894,6 +1276,11 @@ export const AssistantPage: React.FC = () => {
                         )}
                       </div>
                       {msg.content}
+                      {msg.toolsUsed && msg.toolsUsed.length > 0 && (
+                        <div className="mt-1.5 text-[11px] text-muted">
+                          Tools used: {Array.from(new Set(msg.toolsUsed)).join(", ")}
+                        </div>
+                      )}
                     </div>
                   ))}
                   {asking && (
@@ -931,6 +1318,7 @@ export const AssistantPage: React.FC = () => {
                 </Button>
                 <Button
                   size="sm"
+                  data-testid="assistant-mic-btn"
                   variant={isRecording ? "danger" : "secondary"}
                   disabled={isTranscribing}
                   onClick={() => void handleToggleVoiceInput()}
@@ -946,6 +1334,14 @@ export const AssistantPage: React.FC = () => {
                       {isTranscribing ? "Transcribing..." : "Voice Input"}
                     </>
                   )}
+                </Button>
+                <Button
+                  size="sm"
+                  variant={continuousMode ? "danger" : "secondary"}
+                  onClick={toggleContinuousTalk}
+                  title="Hands-free continuous voice conversation (Ctrl+Alt+C in browser)"
+                >
+                  {continuousMode ? "End Live Talk" : "Live Talk (Hands-Free)"}
                 </Button>
                 {messages.length > 0 && (
                   <Button
