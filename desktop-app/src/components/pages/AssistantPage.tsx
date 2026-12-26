@@ -299,7 +299,7 @@ export const AssistantPage: React.FC = () => {
             if (!active) return;
             elapsedMs += 100;
             // Grace period so initial speaker output doesn't false-trigger
-            if (elapsedMs < 900) return;
+            if (elapsedMs < 700) return;
             analyser.getByteTimeDomainData(buf);
             let sum = 0;
             for (let i = 0; i < buf.length; i++) {
@@ -307,9 +307,9 @@ export const AssistantPage: React.FC = () => {
               sum += v * v;
             }
             const rms = Math.sqrt(sum / buf.length);
-            if (rms > 0.09) {
+            if (rms > 0.055) {
               speechFrames += 1;
-              if (speechFrames >= 5) {
+              if (speechFrames >= 3) {
                 active = false;
                 stopBargeInMonitor();
                 onInterrupt();
@@ -688,7 +688,19 @@ export const AssistantPage: React.FC = () => {
   const sendPromptText = useCallback(
     async (rawText: string) => {
       const q = rawText.trim();
-      if (!q || askingRef.current) return;
+      if (!q) return;
+      if (/^(stop|stop talking|stop speaking|end live talk|pause|quiet|shut up|band karo|ruk jao|chup)\.?$/i.test(q)) {
+        continuousRef.current = false;
+        setContinuousMode(false);
+        stopAudioPlayback();
+        stopMicResources();
+        isRecordingRef.current = false;
+        setIsRecording(false);
+        setPromptInput("");
+        setVoiceStatus("Live Talk stopped.");
+        return;
+      }
+      if (askingRef.current) return;
       askingRef.current = true;
       setAsking(true);
       setAskError(null);
